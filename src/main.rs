@@ -125,7 +125,7 @@ impl Server {
         open_world_hint = false
     ))]
     async fn plan_read(&self, Parameters(input): Parameters<Read>) -> Result<Json<Plan>, String> {
-        self.run(move |db, checkout| store::read(db, checkout, input.details))
+        self.run(move |db, checkout| store::read(db, checkout, None, input.details))
             .await
     }
 
