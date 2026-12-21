@@ -1,0 +1,141 @@
+mod checkout;
+mod store;
+
+use std::{
+    env, fs,
+    path::PathBuf,
+    sync::{Arc, Mutex},
+};
+
+use anyhow::{Context, Result};
+use clap::{Parser, Subcommand};
+use rmcp::{
+    Json, ServerHandler, ServiceExt, handler::server::wrapper::Parameters, tool, tool_handler,
+    tool_router,
+};
+use rusqlite::Connection;
+use schemars::JsonSchema;
+use serde::Deserialize;
+
+use checkout::Checkout;
+use store::Plan;
+
+/// Run a local plan MCP server over stdio in the current Git worktree.
+#[derive(Parser)]
+#[command(version)]
+struct Cli {
+    #[command(subcommand)]
+    command: Option<Command>,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Archive plans whose known worktree folders have all disappeared.
+    ArchiveMissing {
+        /// List matching plans without archiving them.
+        #[arg(long)]
+        dry_run: bool,
+    },
+}
+
+fn database_path() -> Result<PathBuf> {
+    let state = env::var_os("XDG_STATE_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .or_else(|| env::home_dir().map(|p| p.join(".local/state")))
+        .context("Set XDG_STATE_HOME or HOME to a local directory")?;
+    let dir = state.join("plan-mcp");
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder.recursive(true).create(&dir)?;
+    Ok(dir.join("plans.db"))
+}
+
+struct Server {
+    db: Arc<Mutex<Connection>>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct Read {
+    /// Include the full Markdown notes. Defaults to the short overview.
+    #[serde(default)]
+    details: bool,
+}
+
+#[tool_handler(
+    name = "plan-mcp",
+    instructions = "Use plan_read when starting or resuming feature work, including after compaction. \
+    In Plan mode, use plan_update to create and revise local planning notes. Stay in Plan mode for this. \
+    Saving a plan never edits the checkout or authorizes implementation. Keep the overview current \
+    after decisions, completed steps and verification. Read details before replacing them."
+)]
+impl ServerHandler for Server {}
+
+#[tool_router]
+impl Server {
+    async fn run(
+        &self,
+        action: impl FnOnce(&mut Connection, &Checkout) -> Result<Plan> + Send + 'static,
+    ) -> Result<Json<Plan>, String> {
+        let db = self.db.clone();
+        tokio::task::spawn_blocking(move || {
+            let checkout = Checkout::current()?;
+            let mut db = db
+                .lock()
+                .map_err(|_| anyhow::anyhow!("Database unavailable"))?;
+            action(&mut db, &checkout)
+        })
+        .await
+        .map_err(|e| e.to_string())?
+        .map(Json)
+        .map_err(|e| e.to_string())
+    }
+
+    /// Read the current Git branch's plan. A null overview means no active plan.
+    /// Records this worktree folder for archive checks without changing the plan.
+    #[tool(annotations(
+        destructive_hint = false,
+        idempotent_hint = true,
+        open_world_hint = false
+    ))]
+    async fn plan_read(&self, Parameters(input): Parameters<Read>) -> Result<Json<Plan>, String> {
+        self.run(move |db, checkout| store::read(db, checkout, input.details))
+            .await
+    }
+
+    /// Save a new local plan revision. Use in Plan mode without switching to Build.
+    /// Copy remote, branch and revision from plan_read. Supply only the fields to change.
+    /// This keeps previous revisions and leaves project files and Git untouched.
+    #[tool(annotations(
+        read_only_hint = false,
+        destructive_hint = false,
+        open_world_hint = false
+    ))]
+    async fn plan_update(
+        &self,
+        Parameters(changes): Parameters<Plan>,
+    ) -> Result<Json<Plan>, String> {
+        self.run(move |db, checkout| store::update(db, checkout, changes))
+            .await
+    }
+}
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> Result<()> {
+    let cli = Cli::parse();
+    let mut db = store::open(&database_path()?)?;
+    if let Some(Command::ArchiveMissing { dry_run }) = cli.command {
+        return store::archive_missing(&mut db, dry_run);
+    }
+    let server = Server {
+        db: Arc::new(Mutex::new(db)),
+    };
+    server
+        .serve(rmcp::transport::stdio())
+        .await?
+        .waiting()
+        .await?;
+    Ok(())
+}

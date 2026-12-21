@@ -1,0 +1,262 @@
+use std::{
+    io::{BufRead, BufReader, Write},
+    path::{Path, PathBuf},
+    process::{Child, ChildStdout, Command, Stdio},
+};
+
+use serde_json::{Value, json};
+
+fn git(path: &Path, args: &[&str]) {
+    let result = Command::new("git")
+        .current_dir(path)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+}
+
+fn repo(state: &Path, name: &str) -> PathBuf {
+    let path = state.join(name);
+    git(state, &["init", "-qb", "feature/checkout", name]);
+    git(
+        &path,
+        &["remote", "add", "origin", "git@example.test:shop.git"],
+    );
+    path
+}
+
+fn command(state: &Path) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_plan-mcp"));
+    command.env("XDG_STATE_HOME", state);
+    command
+}
+
+struct Client {
+    process: Child,
+    output: BufReader<ChildStdout>,
+}
+
+impl Client {
+    fn start(state: &Path, dir: &Path) -> Self {
+        let mut process = command(state)
+            .current_dir(dir)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let output = BufReader::new(process.stdout.take().unwrap());
+        let mut client = Self { process, output };
+        let result = client.request("server/discover", json!({}));
+        assert!(
+            result["instructions"]
+                .as_str()
+                .unwrap()
+                .contains("Plan mode")
+        );
+        client
+    }
+
+    fn request(&mut self, method: &str, mut params: Value) -> Value {
+        params["_meta"] = json!({
+            "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+            "io.modelcontextprotocol/clientInfo": {"name": "test", "version": "1"},
+            "io.modelcontextprotocol/clientCapabilities": {}
+        });
+        let msg = json!({"jsonrpc":"2.0", "id":1, "method":method, "params":params});
+        writeln!(self.process.stdin.as_mut().unwrap(), "{msg}").unwrap();
+        let mut line = String::new();
+        self.output.read_line(&mut line).unwrap();
+        let response: Value = serde_json::from_str(&line).unwrap();
+        assert!(response["error"].is_null(), "{response}");
+        response["result"].clone()
+    }
+
+    fn call(&mut self, name: &str, args: Value) -> Value {
+        self.request("tools/call", json!({"name":name, "arguments":args}))
+    }
+
+    fn read(&mut self) -> Value {
+        let result = self.call("plan_read", json!({}));
+        assert_eq!(result["isError"], false, "{result}");
+        result["structuredContent"].clone()
+    }
+}
+
+impl Drop for Client {
+    fn drop(&mut self) {
+        self.process.stdin.take();
+        self.process.wait().unwrap();
+    }
+}
+
+#[test]
+fn plan_mode_and_independent_backends() {
+    let tmp = tempfile::tempdir().unwrap();
+    let state = tmp.path();
+    let repo = repo(state, "shop");
+    let mut a = Client::start(state, &repo);
+    let mut b = Client::start(state, &repo);
+    let tools = a.request("tools/list", json!({}));
+    let update = tools["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "plan_update")
+        .unwrap();
+    assert!(
+        update["description"]
+            .as_str()
+            .unwrap()
+            .contains("Plan mode")
+    );
+    assert_eq!(update["annotations"]["destructiveHint"], false);
+    assert_eq!(update["annotations"]["readOnlyHint"], false);
+
+    let mut first = a.read();
+    let stale = b.read();
+    assert_eq!(first["revision"], 0);
+    assert_eq!(first["branch"], "feature/checkout");
+    first["overview"] = json!("Next: receipt");
+    first["details"] = json!("## Checklist\n- [ ] Tax");
+    assert_eq!(a.call("plan_update", first)["isError"], false);
+    let current = b.read();
+    assert_eq!(current["overview"], "Next: receipt");
+    assert!(current.get("details").is_none());
+    let mut conflicting = stale;
+    conflicting["overview"] = json!("Stale");
+    let error = b.call("plan_update", conflicting);
+    assert_eq!(error["isError"], true);
+    assert!(
+        error["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("conflict")
+    );
+    assert_eq!(
+        b.call("plan_read", json!({"details":true}))["structuredContent"]["details"],
+        "## Checklist\n- [ ] Tax"
+    );
+    git(&repo, &["switch", "-c", "feature/checkout--tax"]);
+    assert!(b.read()["overview"].is_null());
+    assert_eq!(b.call("plan_update", current)["isError"], true);
+}
+
+#[test]
+fn concurrent_edits_have_one_winner_and_remote_changes_isolate_plans() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = repo(tmp.path(), "shop");
+    let mut a = Client::start(tmp.path(), &dir);
+    let mut b = Client::start(tmp.path(), &dir);
+    let mut left = a.read();
+    let mut right = b.read();
+    left["overview"] = json!("Left");
+    right["overview"] = json!("Right");
+    let (a_result, b_result) = std::thread::scope(|s| {
+        let task = s.spawn(|| a.call("plan_update", left));
+        let result = b.call("plan_update", right);
+        (task.join().unwrap(), result)
+    });
+    assert_ne!(a_result["isError"], b_result["isError"]);
+    let saved = a.read();
+    assert_eq!(saved["revision"], 1);
+    assert_eq!(saved, b.read());
+
+    git(
+        &dir,
+        &["remote", "set-url", "origin", "git@example.test:other.git"],
+    );
+    assert!(a.read()["overview"].is_null());
+    assert_eq!(a.call("plan_update", saved)["isError"], true);
+    assert!(b.read()["overview"].is_null());
+}
+
+fn archive(state: &Path, dry_run: bool) -> String {
+    let mut cli = command(state);
+    cli.current_dir(state).arg("archive-missing");
+    if dry_run {
+        cli.arg("--dry-run");
+    }
+    let result = cli.output().unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    String::from_utf8(result.stdout).unwrap()
+}
+
+#[test]
+fn archive_requires_every_known_worktree_folder_to_be_gone() {
+    let tmp = tempfile::tempdir().unwrap();
+    let state = tmp.path();
+    let first = repo(state, "shop");
+    let second = repo(state, "another checkout");
+    let nested = first.join("src");
+    std::fs::create_dir(&nested).unwrap();
+    let mut client = Client::start(state, &nested);
+    let mut plan = client.read();
+    plan["overview"] = json!("Receipt");
+    let saved = client.call("plan_update", plan)["structuredContent"].clone();
+    drop(client);
+
+    std::fs::remove_dir(&nested).unwrap();
+    assert!(archive(state, false).is_empty());
+    assert_eq!(Client::start(state, &second).read(), saved);
+    std::fs::remove_dir_all(&first).unwrap();
+    std::fs::remove_dir_all(second.join(".git")).unwrap();
+    assert!(archive(state, false).is_empty());
+    std::fs::remove_dir(&second).unwrap();
+    assert!(archive(state, true).contains("Would archive"));
+    assert!(archive(state, false).contains("Archived"));
+    assert!(archive(state, false).is_empty());
+
+    let mut fresh = Client::start(state, &repo(state, "new"));
+    let mut empty = fresh.read();
+    assert!(empty["overview"].is_null());
+    assert_eq!(fresh.call("plan_update", saved)["isError"], true);
+    empty["overview"] = json!("New feature");
+    assert_eq!(fresh.call("plan_update", empty)["isError"], false);
+}
+
+#[test]
+fn archive_treats_a_replacement_file_as_a_missing_folder() {
+    let tmp = tempfile::tempdir().unwrap();
+    let state = tmp.path();
+    let dir = repo(state, "shop");
+    let mut client = Client::start(state, &dir);
+    let mut plan = client.read();
+    plan["overview"] = json!("Receipt");
+    assert_eq!(client.call("plan_update", plan)["isError"], false);
+    drop(client);
+
+    std::fs::remove_dir_all(&dir).unwrap();
+    std::fs::write(&dir, "keep").unwrap();
+    assert!(archive(state, false).contains("Archived"));
+    assert_eq!(std::fs::read_to_string(dir).unwrap(), "keep");
+}
+
+#[cfg(unix)]
+#[test]
+fn archive_skips_inaccessible_paths() {
+    let tmp = tempfile::tempdir().unwrap();
+    let state = tmp.path();
+    let dir = repo(state, "shop");
+    let mut client = Client::start(state, &dir);
+    let mut plan = client.read();
+    plan["overview"] = json!("Keep this");
+    let saved = client.call("plan_update", plan)["structuredContent"].clone();
+    drop(client);
+
+    // A symlink loop makes metadata fail even when the tests run as root.
+    std::fs::remove_dir_all(&dir).unwrap();
+    std::os::unix::fs::symlink(&dir, &dir).unwrap();
+    let output = command(state).arg("archive-missing").output().unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("Skipping"));
+    std::fs::remove_file(dir).unwrap();
+    assert_eq!(Client::start(state, &repo(state, "shop")).read(), saved);
+}

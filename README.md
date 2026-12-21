@@ -1,0 +1,74 @@
+# plan-mcp
+
+Keep a feature plan across sessions and context compaction. Each Git branch has
+its own plan, keyed by the exact `git remote get-url origin` output and full
+local branch name. Plans stay on this machine, outside the checkout.
+
+## Run
+
+With Rust and Git installed, run `cargo install --locked --path .` in this
+repository. Configure your MCP client to launch `plan-mcp` over stdio in the
+worktree. For OpenCode V2, add this server to `opencode.jsonc`:
+
+```json
+{
+  "$schema": "https://opencode.ai/config.json",
+  "mcp": {
+    "servers": {
+      "plan": { "type": "local", "command": ["plan-mcp"] }
+    }
+  }
+}
+```
+
+Keep the default per-directory connection. Each call checks Git in the
+server's working directory. Use a named branch and an `origin` URL without
+embedded credentials. Different URL spellings, including SSH and HTTPS,
+produce separate plans.
+
+## Plan mode
+
+Use both tools in Plan mode. Saving a plan leaves project files and Git
+untouched. It requires no switch to Build and grants no approval to implement.
+The host still controls tool permissions.
+
+1. Call `plan_read` on startup and after compaction. `overview: null` means
+   there's no active plan. Pass `details: true` for the Markdown notes.
+2. Call `plan_update` with the returned `remote`, `branch` and `revision`.
+   Include a short `overview` for a new plan. For example:
+
+   ```json
+   {
+     "remote": "git@example.org:shop.git",
+     "branch": "checkout",
+     "revision": 0,
+     "overview": "Receipt totals: tax tests pass. Next: check discounts.",
+     "details": "- [x] Test tax rounding\n- [ ] Verify discounts before tax"
+   }
+   ```
+
+3. Keep the overview to 2,000 characters or fewer. Each update appends a revision
+   and preserves omitted fields. Read the details before replacing them.
+   If another client saved first, reread the plan and reconcile the edits.
+
+Processes using the same local SQLite file share plans. The file lives at
+`$XDG_STATE_HOME/plan-mcp/plans.db`, defaulting to
+`~/.local/state/plan-mcp/plans.db`.
+
+## Archive missing worktrees
+
+Run these commands from any directory:
+
+```sh
+plan-mcp archive-missing --dry-run
+plan-mcp archive-missing
+```
+
+The command checks worktree roots seen when reading or saving an active plan.
+It archives a plan when all those folders are gone. An existing folder keeps
+the plan active even if you switched branches or removed `.git`. A filesystem
+error skips the plan and sets a nonzero exit status. If you moved a checkout,
+read the plan there first so the server knows its new location.
+
+Archiving hides the plan and preserves its history in SQLite. Reusing the
+branch starts with a blank plan.
