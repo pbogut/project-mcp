@@ -14,7 +14,13 @@ const plan = { branch: "checkout", revision: 3, overview: "Verify discounts" }
 
 beforeAll(() => {
   const command = join(directory, "plan-mcp")
-  writeFileSync(command, `#!/bin/sh\n[ "$*" = "read --session-id ses_test" ] && cat ./result.json\n`)
+  writeFileSync(command, `#!/bin/sh
+case "$*" in
+  "read --session-id ses_test") cat ./result.json ;;
+  "read --session-id ses_test --details") cat ./details.json ;;
+  *) exit 1 ;;
+esac
+`)
   chmodSync(command, 0o700)
   process.env.PATH = directory + delimiter + path
 })
@@ -31,7 +37,7 @@ function writeCliResult(value: unknown) {
 async function setup(status = "connected") {
   let step!: (event: SessionStep) => Promise<void>
   let evaluate!: (event: PermissionEvaluation) => void
-  let read!: (input: { sessionID: string }) => Promise<unknown>
+  let read!: (input: { sessionID: string; details?: boolean }) => Promise<unknown>
   let afterTool!: (event: { tool: string; status: string }) => Promise<void>
   const emit = mock(async () => {})
   const history: unknown[] = []
@@ -89,13 +95,27 @@ test("sidebar reads are scoped to this worktree and omit the remote and details"
   assertPermission.mockRejectedValueOnce(new Error("denied"))
   expect(await read(input)).toEqual({})
   writeCliResult({ ...plan, overview: null })
-  expect(await read(input)).toEqual({})
+  expect(await read(input)).toEqual({ plan: { ...plan, overview: null } })
   writeCliResult(plan)
   location.directory = "/other"
   expect(await read(input)).toEqual({})
 })
 
-test("selection, updates and archiving refresh the sidebar without sending plan data", async () => {
+test("the full plan uses --details and preserves Markdown without exposing the remote", async () => {
+  const { read, assertPermission } = await setup()
+  const input = { sessionID: "ses_test", details: true }
+  const details = "## Steps\n- [x] Verify taxes\n- [ ] Check receipts"
+  writeFileSync(join(directory, "details.json"), JSON.stringify({ ...plan, details, remote: "example" }))
+  expect(await read(input)).toEqual({ plan: { ...plan, details } })
+  const named = { ...plan, branch: "master", name: "receipts", details }
+  writeFileSync(join(directory, "details.json"), JSON.stringify(named))
+  expect(await read(input)).toEqual({ plan: named })
+  expect(await read({ ...input, sessionID: "ses_other" })).toEqual({})
+  assertPermission.mockRejectedValueOnce(new Error("denied"))
+  expect(await read(input)).toEqual({})
+})
+
+test("selection, updates and archiving refresh both views without sending plan data", async () => {
   const { afterTool, emit } = await setup()
   await afterTool({ tool: "plan_plan_read", status: "completed" })
   for (const tool of ["plan_plan_select", "plan_plan_update", "plan_plan_archive"]) {
@@ -126,7 +146,8 @@ test("restore the current overview once per successful checkpoint", async () => 
   history.push({ ...checkpoint, id: "c2", reason: "auto" })
   const named = { branch: "master", name: "receipts", revision: 4, overview: plan.overview }
   writeCliResult(named)
-  expect((await runStep({ first: false }))[0].text).toContain(JSON.stringify(named))
+  const [restored] = await runStep({ first: false })
+  expect(JSON.parse(restored.text.split("\n")[1])).toEqual(named)
 })
 
 test("skip ordinary steps, failures and checkpoints already followed by a response", async () => {

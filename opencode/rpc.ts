@@ -1,10 +1,11 @@
 import { Rpc } from "@opencode/plugin/rpc"
 
-export type Overview = {
+export type BranchPlan = {
   branch: string
   name?: string
   revision: number
-  overview: string
+  overview: string | null
+  details?: string
 }
 
 export const PlanRpc = Rpc.define({
@@ -13,7 +14,7 @@ export const PlanRpc = Rpc.define({
     read: {
       input: {
         type: "object",
-        properties: { sessionID: { type: "string" } },
+        properties: { sessionID: { type: "string" }, details: { type: "boolean" } },
         required: ["sessionID"],
         additionalProperties: false,
       },
@@ -26,7 +27,8 @@ export const PlanRpc = Rpc.define({
               branch: { type: "string" },
               name: { type: "string" },
               revision: { type: "integer" },
-              overview: { type: "string" },
+              overview: { anyOf: [{ type: "string" }, { type: "null" }] },
+              details: { type: "string" },
             },
             required: ["branch", "revision", "overview"],
             additionalProperties: false,

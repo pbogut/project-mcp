@@ -64,12 +64,22 @@ when present, revision and overview to history as a hidden message. The
 agent compares the notes with the conversation and can use `plan_update`
 to record missing decisions or progress. The plugin never writes revisions.
 
-The session sidebar shows the task name if present, the revision and a
-short preview. It refreshes after `plan_select`, `plan_update` and
-`plan_archive` in OpenCode and when you change branches or worktrees.
-While open, it checks every 15 seconds for edits from other clients.
-The preview disappears when the session has no active plan or loses
-read access.
+In an OpenCode session, type `/plan` and press `Enter` while **Show branch
+plan** is highlighted, or click **Plan** in the sidebar. Both open the
+panel locally. If you dismiss the suggestions with `Esc` or a space first,
+`Enter` sends `/plan` to the model as a message.
+
+The panel shows the branch, revision, overview and full Markdown notes.
+Scroll with the arrow keys or `j` and `k`. Press `f` to toggle full screen
+and `Esc` or `q` to close. Narrow terminals always use full screen.
+
+The sidebar shows the revision and a four-line preview. Both views show
+the selected task name when present. They refresh after `plan_select`,
+`plan_update` and `plan_archive` in OpenCode and when you change branches
+or worktrees. While open, they check every 15 seconds for edits from other
+clients. The preview disappears when the session has no active plan or
+loses read access. The panel distinguishes an empty plan from an
+unavailable one.
 
 Install the current binary as above. Keep the local MCP server named `plan`
 and add the plugin directory to `plugins` in the same `opencode.jsonc`:
@@ -88,9 +98,26 @@ server's `PATH` and use the same `XDG_STATE_HOME` for both. With no active
 plan, no selection on a default branch, a disabled server or a failed read,
 the session continues without the extra message.
 
-Tested with OpenCode 2.6.6. Recovery uses its experimental `experimental.step`
-hook. To run plugin checks, use `bun install --frozen-lockfile`, `bun test`
-and `bun run typecheck` in `opencode/`.
+To try the plugin before installing it, configure the `plan` server as
+shown under [Run](#run), then run these commands from this repository:
+
+```sh
+cargo build --locked
+PATH="$PWD/target/debug:$PATH" \
+  OPENCODE_CONFIG_CONTENT="{\"plugins\":[\"$PWD/opencode\"]}" \
+  opencode --standalone
+```
+
+This starts a private OpenCode server using the local binary and your usual
+plan database. Open a session and compare `/plan` with the output of
+`target/debug/plan-mcp read --details`. On a default branch, select a task
+first and add `--name <task>` to the command. To check recovery, run
+`/compact` with a saved plan, then ask for the restored revision without
+calling any tools.
+
+Tested with OpenCode 2.6.6. Recovery uses the experimental `experimental.step`
+hook. Bun is only needed for development. Run `bun install --frozen-lockfile`,
+`bun test` and `bun run typecheck` in `opencode/`.
 
 ## Plan mode
 

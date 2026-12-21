@@ -2,11 +2,11 @@ import { execFile } from "node:child_process"
 import { promisify } from "node:util"
 import { Plugin } from "@opencode/plugin"
 import type { SessionStep } from "@opencode/plugin/promise/session"
-import { PlanRpc, type Overview } from "./rpc"
+import { PlanRpc, type BranchPlan } from "./rpc"
 
 const run = promisify(execFile)
 
-async function readPlan(ctx: Plugin.Context, sessionID: string): Promise<Overview | undefined> {
+async function readPlan(ctx: Plugin.Context, sessionID: string, details = false): Promise<BranchPlan | undefined> {
   const { location, agent } = await ctx.session.get({ sessionID })
   if (location.directory !== ctx.location.directory) return
   const servers = await ctx.mcp.list({ location })
@@ -19,14 +19,21 @@ async function readPlan(ctx: Plugin.Context, sessionID: string): Promise<Overvie
     resources: ["*"],
     metadata: { planMcpAutomatic: true },
   })
-  const { stdout } = await run("plan-mcp", ["read", "--session-id", sessionID], {
+  const args = ["read", "--session-id", sessionID]
+  if (details) args.push("--details")
+  const { stdout } = await run("plan-mcp", args, {
     cwd: location.directory,
     timeout: 2000,
+    maxBuffer: 16 * 1024 * 1024,
   })
-  const { branch, name, revision, overview } = JSON.parse(stdout)
-  if (typeof branch !== "string" || !Number.isSafeInteger(revision) || typeof overview !== "string") return
+  const { branch, name, revision, overview, details: notes } = JSON.parse(stdout)
+  if (typeof branch !== "string" || !Number.isSafeInteger(revision)) return
   if (name !== undefined && typeof name !== "string") return
-  return { branch, ...(name !== undefined && { name }), revision, overview }
+  if (overview !== null && typeof overview !== "string") return
+  const plan: BranchPlan = { branch, revision, overview }
+  if (name !== undefined) plan.name = name
+  if (details && overview && typeof notes === "string") plan.details = notes
+  return plan
 }
 
 async function restore(ctx: Plugin.Context, { sessionID, messages }: SessionStep) {
@@ -39,7 +46,7 @@ async function restore(ctx: Plugin.Context, { sessionID, messages }: SessionStep
   if (last?.type !== "compaction" || last.status !== "completed") return
 
   const plan = await readPlan(ctx, sessionID)
-  if (!plan) return
+  if (!plan?.overview) return
 
   messages.push({
     metadata: { planMcpRestored: last.id },
@@ -67,13 +74,14 @@ export default Plugin.define({
 
     const rpc = await ctx.rpc.register(PlanRpc, {
       async read(input) {
-        const { sessionID } = input as { sessionID: string }
-        const plan = await readPlan(ctx, sessionID).catch(() => undefined)
+        const { sessionID, details } = input as { sessionID: string; details?: boolean }
+        const plan = await readPlan(ctx, sessionID, details).catch(() => undefined)
         return plan ? { plan } : {}
       },
     })
     await ctx.tool.hook("execute.after", async (event) => {
-      if (event.status === "completed" && ["plan_plan_select", "plan_plan_update", "plan_plan_archive"].includes(event.tool)) {
+      if (event.status !== "completed") return
+      if (["plan_plan_select", "plan_plan_update", "plan_plan_archive"].includes(event.tool)) {
         await rpc.events.emit("updated", {}).catch(() => {})
       }
     })
