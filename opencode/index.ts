@@ -2,15 +2,31 @@ import { execFile } from "node:child_process"
 import { promisify } from "node:util"
 import { Plugin } from "@opencode/plugin"
 import type { SessionStep } from "@opencode/plugin/promise/session"
+import { PlanRpc, type Overview } from "./rpc"
 
 const run = promisify(execFile)
 
-async function readPlan(cwd: string, sessionID: string) {
-  const { stdout } = await run("plan-mcp", ["read", "--session-id", sessionID], { cwd, timeout: 2000 })
+async function readPlan(ctx: Plugin.Context, sessionID: string): Promise<Overview | undefined> {
+  const { location, agent } = await ctx.session.get({ sessionID })
+  if (location.directory !== ctx.location.directory) return
+  const servers = await ctx.mcp.list({ location })
+  const status = servers.data.find((s) => s.name === "plan")?.status.status
+  if (status !== "connected" && status !== "pending") return
+  await ctx.permission.assert({
+    sessionID,
+    agent,
+    action: "plan_plan_read",
+    resources: ["*"],
+    metadata: { planMcpAutomatic: true },
+  })
+  const { stdout } = await run("plan-mcp", ["read", "--session-id", sessionID], {
+    cwd: location.directory,
+    timeout: 2000,
+  })
   const { branch, name, revision, overview } = JSON.parse(stdout)
   if (typeof branch !== "string" || !Number.isSafeInteger(revision) || typeof overview !== "string") return
   if (name !== undefined && typeof name !== "string") return
-  return { branch, name, revision, overview }
+  return { branch, ...(name !== undefined && { name }), revision, overview }
 }
 
 async function restore(ctx: Plugin.Context, { sessionID, messages }: SessionStep) {
@@ -22,18 +38,7 @@ async function restore(ctx: Plugin.Context, { sessionID, messages }: SessionStep
   )
   if (last?.type !== "compaction" || last.status !== "completed") return
 
-  const { location, agent } = await ctx.session.get({ sessionID })
-  const servers = await ctx.mcp.list({ location })
-  const status = servers.data.find((s) => s.name === "plan")?.status.status
-  if (status !== "connected" && status !== "pending") return
-  await ctx.permission.assert({
-    sessionID,
-    agent,
-    action: "plan_plan_read",
-    resources: ["*"],
-    metadata: { planMcpAutomatic: true },
-  })
-  const plan = await readPlan(location.directory, sessionID)
+  const plan = await readPlan(ctx, sessionID)
   if (!plan) return
 
   messages.push({
@@ -59,5 +64,18 @@ export default Plugin.define({
     })
     // Missing Git context, denied reads and unavailable plans must not block a turn.
     await ctx.session.hook("experimental.step", (step) => restore(ctx, step).catch(() => {}))
+
+    const rpc = await ctx.rpc.register(PlanRpc, {
+      async read(input) {
+        const { sessionID } = input as { sessionID: string }
+        const plan = await readPlan(ctx, sessionID).catch(() => undefined)
+        return plan ? { plan } : {}
+      },
+    })
+    await ctx.tool.hook("execute.after", async (event) => {
+      if (event.status === "completed" && ["plan_plan_select", "plan_plan_update", "plan_plan_archive"].includes(event.tool)) {
+        await rpc.events.emit("updated", {}).catch(() => {})
+      }
+    })
   },
 })

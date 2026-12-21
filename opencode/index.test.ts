@@ -31,10 +31,26 @@ function writeCliResult(value: unknown) {
 async function setup(status = "connected") {
   let step!: (event: SessionStep) => Promise<void>
   let evaluate!: (event: PermissionEvaluation) => void
+  let read!: (input: { sessionID: string }) => Promise<unknown>
+  let afterTool!: (event: { tool: string; status: string }) => Promise<void>
+  const emit = mock(async () => {})
   const history: unknown[] = []
   const assertPermission = mock(async (_input: Omit<PermissionEvaluation, "effect">) => {})
   const sessionID = "ses_test" as SessionStep["sessionID"]
   const ctx = {
+    location: { directory },
+    rpc: {
+      register: async (_rpc: unknown, handlers: { read: typeof read }) => {
+        read = handlers.read
+        return { events: { emit } }
+      },
+    },
+    tool: {
+      hook(name: string, callback: typeof afterTool) {
+        expect(name).toBe("execute.after")
+        afterTool = callback
+      },
+    },
     session: {
       hook(name: string, callback: typeof step) {
         expect(name).toBe("experimental.step")
@@ -59,8 +75,37 @@ async function setup(status = "connected") {
     history.push(...messages.map((m) => ({ ...m, type: "synthetic" })))
     return messages
   }
-  return { history, assertPermission, runStep, evaluate }
+  return { history, assertPermission, runStep, evaluate, read, afterTool, emit, location: ctx.location }
 }
+
+test("sidebar reads are scoped to this worktree and omit the remote and details", async () => {
+  const { read, assertPermission, location } = await setup()
+  writeCliResult({ ...plan, remote: "example", details: "notes" })
+  const input = { sessionID: "ses_test" }
+  expect(await read(input)).toEqual({ plan })
+  const named = { ...plan, branch: "master", name: "receipts" }
+  writeCliResult({ ...named, remote: "example", details: "notes" })
+  expect(await read(input)).toEqual({ plan: named })
+  assertPermission.mockRejectedValueOnce(new Error("denied"))
+  expect(await read(input)).toEqual({})
+  writeCliResult({ ...plan, overview: null })
+  expect(await read(input)).toEqual({})
+  writeCliResult(plan)
+  location.directory = "/other"
+  expect(await read(input)).toEqual({})
+})
+
+test("selection, updates and archiving refresh the sidebar without sending plan data", async () => {
+  const { afterTool, emit } = await setup()
+  await afterTool({ tool: "plan_plan_read", status: "completed" })
+  for (const tool of ["plan_plan_select", "plan_plan_update", "plan_plan_archive"]) {
+    await afterTool({ tool, status: "error" })
+    expect(emit).not.toHaveBeenCalled()
+    await afterTool({ tool, status: "completed" })
+    expect(emit).toHaveBeenCalledWith("updated", {})
+    emit.mockClear()
+  }
+})
 
 test("restore the current overview once per successful checkpoint", async () => {
   const { history, assertPermission, runStep } = await setup()

@@ -56,13 +56,20 @@ On a default branch, use `plan-mcp read --name waybar-clock` or pass
 name takes precedence and leaves the selection unchanged. Add `--details`
 to include the Markdown notes.
 
-## OpenCode recovery
+## OpenCode integration
 
 The optional plugin restores the session's plan on the first model step
 after automatic compaction or `/compact`. It adds the branch, task name
 when present, revision and overview to history as a hidden message. The
 agent compares the notes with the conversation and can use `plan_update`
 to record missing decisions or progress. The plugin never writes revisions.
+
+The session sidebar shows the task name if present, the revision and a
+short preview. It refreshes after `plan_select`, `plan_update` and
+`plan_archive` in OpenCode and when you change branches or worktrees.
+While open, it checks every 15 seconds for edits from other clients.
+The preview disappears when the session has no active plan or loses
+read access.
 
 Install the current binary as above. Keep the local MCP server named `plan`
 and add the plugin directory to `plugins` in the same `opencode.jsonc`:
