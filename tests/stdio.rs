@@ -403,6 +403,54 @@ fn manual_archive_isolates_tasks_and_clears_their_selections() {
 }
 
 #[test]
+fn cli_read_matches_mcp_in_the_current_checkout() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = repo(tmp.path(), "shop");
+    let mut client = Client::start(tmp.path(), &dir);
+    let cli = |args: &[&str]| {
+        command(tmp.path())
+            .current_dir(&dir)
+            .arg("read")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let read = |args: &[&str]| -> Value {
+        let output = cli(args);
+        assert!(output.status.success(), "{output:?}");
+        serde_json::from_slice(&output.stdout).unwrap()
+    };
+
+    assert_eq!(read(&[]), client.read());
+    let saved = client.save("Receipt", "## Checklist\n- [ ] Tax");
+    assert_eq!(read(&[]), saved);
+    assert_eq!(read(&["--session-id", "ses_a"]), saved);
+    assert_eq!(
+        read(&["--details"]),
+        client.content("plan_read", json!({"details": true}))
+    );
+    git(&dir, &["switch", "-c", "feature/checkout--tax"]);
+    assert!(read(&[])["overview"].is_null());
+
+    git(&dir, &["switch", "-c", "master"]);
+    client.session = Some("ses_a");
+    client.select("receipt");
+    let receipt = client.save("Receipt", "Receipt notes");
+    client.session = Some("ses_b");
+    client.select("tax");
+    let tax = client.save("Tax", "Tax notes");
+    assert!(!cli(&[]).status.success());
+    assert!(!cli(&["--session-id", "ses_unknown"]).status.success());
+    assert_eq!(read(&["--name", "receipt"]), receipt);
+    assert_eq!(read(&["--session-id", "ses_a", "--name", "tax"]), tax);
+    assert_eq!(read(&["--session-id", "ses_a"]), receipt);
+    assert_eq!(
+        read(&["--session-id", "ses_b", "--details"]),
+        client.content("plan_read", json!({"details": true}))
+    );
+}
+
+#[test]
 fn plan_mode_and_independent_backends() {
     let tmp = tempfile::tempdir().unwrap();
     let state = tmp.path();

@@ -30,6 +30,18 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Print the current branch's plan as JSON.
+    Read {
+        /// Read the plan selected by this OpenCode session.
+        #[arg(long)]
+        session_id: Option<String>,
+        /// Inspect a named plan without changing the session's selection.
+        #[arg(long)]
+        name: Option<String>,
+        /// Include the full Markdown notes.
+        #[arg(long)]
+        details: bool,
+    },
     /// Archive plans whose known worktree folders have all disappeared.
     ArchiveMissing {
         /// List matching plans without archiving them.
@@ -254,8 +266,26 @@ impl Server {
 async fn main() -> Result<()> {
     let cli = Cli::parse();
     let mut db = store::open(&database_path()?)?;
-    if let Some(Command::ArchiveMissing { dry_run }) = cli.command {
-        return store::archive_missing(&mut db, dry_run);
+    match cli.command {
+        Some(Command::Read {
+            session_id,
+            name,
+            details,
+        }) => {
+            let plan = store::read(
+                &mut db,
+                &Checkout::current()?,
+                session_id.as_deref(),
+                name.as_deref(),
+                details,
+            )?;
+            println!("{}", serde_json::to_string(&plan)?);
+            return Ok(());
+        }
+        Some(Command::ArchiveMissing { dry_run }) => {
+            return store::archive_missing(&mut db, dry_run);
+        }
+        None => (),
     }
     let server = Server {
         db: Arc::new(Mutex::new(db)),

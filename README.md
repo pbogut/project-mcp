@@ -48,6 +48,43 @@ must pass `name` on every read and update.
 Other branches have one plan. Omit the name. If the default branch changes,
 existing named plans on the former default remain accessible by name.
 
+## Read a plan from the command line
+
+Run `plan-mcp read` in a worktree to print the same JSON as `plan_read`.
+On a default branch, use `plan-mcp read --name waybar-clock` or pass
+`--session-id <id>` to read that OpenCode session's selection. An explicit
+name takes precedence and leaves the selection unchanged. Add `--details`
+to include the Markdown notes.
+
+## OpenCode recovery
+
+The optional plugin restores the session's plan on the first model step
+after automatic compaction or `/compact`. It adds the branch, task name
+when present, revision and overview to history as a hidden message. The
+agent compares the notes with the conversation and can use `plan_update`
+to record missing decisions or progress. The plugin never writes revisions.
+
+Install the current binary as above. Keep the local MCP server named `plan`
+and add the plugin directory to `plugins` in the same `opencode.jsonc`:
+
+```json
+{
+  "$schema": "https://opencode.ai/config.json",
+  "plugins": ["/absolute/path/to/plan-mcp/opencode"]
+}
+```
+
+The plugin runs `plan-mcp read --session-id <id>` in the session directory
+only when `plan_plan_read` is allowed without a prompt. Explicit tool calls
+still follow the usual permission rules. Keep `plan-mcp` on the OpenCode
+server's `PATH` and use the same `XDG_STATE_HOME` for both. With no active
+plan, no selection on a default branch, a disabled server or a failed read,
+the session continues without the extra message.
+
+Tested with OpenCode 2.6.6. Recovery uses its experimental `experimental.step`
+hook. To run plugin checks, use `bun install --frozen-lockfile`, `bun test`
+and `bun run typecheck` in `opencode/`.
+
 ## Plan mode
 
 Use these tools in Plan mode. Saving a plan leaves project files and Git
