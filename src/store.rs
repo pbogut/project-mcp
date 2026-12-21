@@ -76,16 +76,11 @@ pub fn parent(db: &Connection, checkout: &Checkout, details: bool) -> Result<Par
     Ok(Parent { parent })
 }
 
-#[derive(Serialize, JsonSchema)]
-pub struct Children {
-    pub children: Vec<Plan>,
-}
-
 pub fn children(
     db: &mut Connection,
     checkout: &Checkout,
     branch: Option<&str>,
-) -> Result<Children> {
+) -> Result<Vec<Plan>> {
     let tx = db.transaction()?;
     let mut children = Vec::new();
     if let Some(branch) = branch {
@@ -110,7 +105,7 @@ pub fn children(
             }
         }
     }
-    Ok(Children { children })
+    Ok(children)
 }
 
 pub fn read(db: &mut Connection, checkout: &Checkout, details: bool) -> Result<Plan> {

@@ -244,10 +244,10 @@ fn linked_worktrees_read_live_plans_without_copying_or_changing_ownership() {
         true
     );
     assert_eq!(parent.read(), original);
-    assert_eq!(
-        parent.content("plan_children", json!({}))["children"],
-        json!([child_plan])
-    );
+    let list = parent.content("plan_children", json!({}));
+    assert_eq!(list["children"].as_array().unwrap().len(), 1);
+    assert_eq!(list["children"][0]["overview"], "Tax ready");
+    assert!(list["children"][0].get("details").is_none());
     let full = parent.content("plan_children", json!({"branch": child}));
     assert_eq!(full["children"][0]["details"], "Tests passed");
     parent.save("Revised", "Discounts first");
@@ -269,6 +269,74 @@ fn linked_worktrees_read_live_plans_without_copying_or_changing_ownership() {
         json!([])
     );
     assert_eq!(parent.read()["overview"], "Revised");
+}
+
+#[test]
+fn local_commit_ancestry_tracks_delivery_and_further_child_work() {
+    let tmp = tempfile::tempdir().unwrap();
+    let state = tmp.path();
+    let dir = repo(state, "shop");
+    commit(&dir, "Initial");
+    let child = "feature/checkout--receipt";
+    git(&dir, &["worktree", "add", "-qb", child, "../receipt"]);
+    let fork = state.join("receipt");
+    let mut parent = Client::start(state, &dir);
+    let mut receipt = Client::start(state, &fork);
+    receipt.save("Receipt in progress", "");
+    let mut status =
+        || parent.content("plan_children", json!({}))["children"][0]["local_git"].clone();
+
+    commit(&fork, "Implement receipt");
+    let before = status();
+    assert_eq!(before["tip_in_parent"], false);
+    git(&dir, &["merge", "--ff-only", child]);
+    commit(&dir, "Parent continues");
+    let after = status();
+    assert_eq!(after["tip_in_parent"], true);
+    assert_eq!(after["child_tip"], before["child_tip"]);
+    assert_ne!(after["parent_tip"], before["parent_tip"]);
+
+    commit(&fork, "Improve receipt");
+    let next = status();
+    assert_eq!(next["tip_in_parent"], false);
+    assert_ne!(next["child_tip"], after["child_tip"]);
+    assert_eq!(next["parent_tip"], after["parent_tip"]);
+}
+
+#[test]
+fn shallow_history_can_prove_inclusion_but_not_exclusion() {
+    let tmp = tempfile::tempdir().unwrap();
+    let state = tmp.path();
+    let dir = repo(state, "shop");
+    let child = "feature/checkout--tax";
+    commit(&dir, "Tax");
+    git(&dir, &["switch", "-c", child]);
+    Client::start(state, &dir).save("Tax ready", "");
+    git(&dir, &["switch", "feature/checkout"]);
+    commit(&dir, "After tax");
+    git(
+        state,
+        &[
+            "clone",
+            "-q",
+            "--no-local",
+            "--depth=1",
+            "--no-single-branch",
+            "shop",
+            "shallow",
+        ],
+    );
+    let shallow = state.join("shallow");
+    git(&shallow, &["branch", child, &format!("origin/{child}")]);
+    git(
+        &shallow,
+        &["remote", "set-url", "origin", "git@example.test:shop.git"],
+    );
+    let mut parent = Client::start(state, &shallow);
+    let mut status = || parent.content("plan_children", json!({}))["children"][0].clone();
+    assert_eq!(status().get("local_git"), Some(&Value::Null));
+    git(&shallow, &["branch", "-f", child, "HEAD"]);
+    assert_eq!(status()["local_git"]["tip_in_parent"], true);
 }
 
 #[test]
@@ -297,6 +365,7 @@ fn relationships_are_literal_one_level_and_local_to_the_remote() {
         .map(|plan| plan["branch"].as_str().unwrap())
         .collect();
     assert_eq!(names, ["ab_%--a", "ab_%--z"]);
+    assert_eq!(children["children"][0].get("local_git"), Some(&Value::Null));
     for branch in ["ab_%--a--b", "AB_%--c", "ab_X--c", "ab_%"] {
         assert_eq!(
             client.call("plan_children", json!({"branch":branch}))["isError"],

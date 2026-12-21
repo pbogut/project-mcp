@@ -1,6 +1,16 @@
 use std::process::Command;
 
 use anyhow::{Context, Result, ensure};
+use schemars::JsonSchema;
+use serde::Serialize;
+
+#[derive(Serialize, JsonSchema)]
+pub struct LocalGit {
+    pub child_tip: String,
+    pub parent_tip: String,
+    /// True if the local parent contains this commit. Excludes uncommitted changes.
+    pub tip_in_parent: bool,
+}
 
 pub struct Checkout {
     pub remote: String,
@@ -35,10 +45,51 @@ impl Checkout {
             root,
         })
     }
+
+    pub fn compare_child(&self, child: &str) -> Option<LocalGit> {
+        let tips = git(
+            &[
+                "show-ref",
+                "--verify",
+                "--hash",
+                &format!("refs/heads/{child}"),
+                &format!("refs/heads/{}", self.branch),
+            ],
+            "Missing local branch",
+        )
+        .ok()?;
+        let (child_tip, parent_tip) = tips.split_once('\n')?;
+        let status = Command::new("git")
+            .env("GIT_NO_LAZY_FETCH", "1")
+            .args(["merge-base", "--is-ancestor", child_tip, parent_tip])
+            .output()
+            .ok()?
+            .status;
+        let tip_in_parent = match status.code()? {
+            0 => true,
+            // A shallow boundary can hide an ancestor even if both tips exist.
+            1 if git(
+                &["rev-parse", "--is-shallow-repository"],
+                "Unknown history depth",
+            )
+            .ok()?
+                == "false" =>
+            {
+                false
+            }
+            _ => return None,
+        };
+        Some(LocalGit {
+            child_tip: child_tip.into(),
+            parent_tip: parent_tip.into(),
+            tip_in_parent,
+        })
+    }
 }
 
 fn git(args: &[&str], error: &str) -> Result<String> {
     let output = Command::new("git")
+        .env("GIT_NO_LAZY_FETCH", "1")
         .args(args)
         .output()
         .context("Cannot run Git")?;

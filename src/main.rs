@@ -15,10 +15,10 @@ use rmcp::{
 };
 use rusqlite::Connection;
 use schemars::JsonSchema;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
-use checkout::Checkout;
-use store::{Children, Parent, Plan};
+use checkout::{Checkout, LocalGit};
+use store::{Parent, Plan};
 
 /// Run a local plan MCP server over stdio in the current Git worktree.
 #[derive(Parser)]
@@ -71,6 +71,19 @@ struct ReadChildren {
     branch: Option<String>,
 }
 
+#[derive(Serialize, JsonSchema)]
+struct Child {
+    #[serde(flatten)]
+    plan: Plan,
+    /// Local commit ancestry only. Null when either tip or its history is unavailable.
+    local_git: Option<LocalGit>,
+}
+
+#[derive(Serialize, JsonSchema)]
+struct Children {
+    children: Vec<Child>,
+}
+
 #[tool_handler(
     name = "plan-mcp",
     instructions = "Use plan_read when starting or resuming feature work, including after compaction. \
@@ -78,7 +91,9 @@ struct ReadChildren {
     Saving a plan never edits the checkout or authorizes implementation. Keep the overview current \
     after decisions, completed steps and verification. Read details before replacing them. \
     On parent--suffix branches, use plan_parent for context and keep a separate plan for your assignment. \
-    In the parent, use plan_children to review progress. Related plans are read-only."
+    In the parent, use plan_children to review progress. Related plans are read-only. \
+    Distinguish implemented work from integrated commits. After verified integration, record what \
+    landed and the commit in the current branch's notes. In the parent, reconcile deliveries with its plan."
 )]
 impl ServerHandler for Server {}
 
@@ -126,13 +141,24 @@ impl Server {
     }
 
     /// List active child plan overviews, or pass a full child branch to read its Markdown too.
+    /// local_git compares current local tips. Check the notes for uncommitted work and verification.
     #[tool(annotations(read_only_hint = true, open_world_hint = false))]
     async fn plan_children(
         &self,
         Parameters(input): Parameters<ReadChildren>,
     ) -> Result<Json<Children>, String> {
-        self.run(move |db, checkout| store::children(db, checkout, input.branch.as_deref()))
-            .await
+        self.run(move |db, checkout| {
+            let plans = store::children(db, checkout, input.branch.as_deref())?;
+            let children = plans
+                .into_iter()
+                .map(|plan| Child {
+                    local_git: checkout.compare_child(&plan.branch),
+                    plan,
+                })
+                .collect();
+            Ok(Children { children })
+        })
+        .await
     }
 
     /// Save a new local plan revision. Use in Plan mode without switching to Build.

@@ -71,6 +71,17 @@ Both lookups are read-only and use the same `origin` URL. They leave the
 other branch's archive checks alone. `plan_update` accepts only the current
 checkout's identity.
 
+`plan_children` also shows `local_git` for each child. `tip_in_parent` tells
+you whether the parent commit contains the child commit in this clone's
+local history. The result includes both commit hashes. `local_git` is null
+if Git can't compare the branches or a shallow clone can't prove inclusion.
+
+A new fork starts at a commit the parent already contains. Uncommitted edits
+won't change that result, and a squash merge can leave the original child
+commit outside the parent's history. After integrating a change, record what
+landed and the commit in the current plan. When resuming the parent, review
+the child notes and update the parent checklist.
+
 ## Archive missing worktrees
 
 Run these commands from any directory:
