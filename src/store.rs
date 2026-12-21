@@ -24,6 +24,16 @@ pub struct Plan {
     pub details: Option<String>,
 }
 
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Archive {
+    /// Copy the current remote, branch, name if present and revision from plan_read.
+    pub remote: String,
+    pub branch: String,
+    pub name: Option<String>,
+    pub revision: i64,
+}
+
 // Existing branch plans keep their history under this name after the upgrade.
 const DEFAULT: &str = "default";
 
@@ -323,20 +333,32 @@ pub fn read(
     Ok(plan)
 }
 
-fn check_selection(
+fn load_for_write(
     db: &Connection,
     checkout: &Checkout,
     session: Option<&str>,
+    remote: &str,
+    branch: &str,
     name: Option<&str>,
-) -> Result<()> {
-    check_name(db, checkout, &checkout.branch, name)?;
+    revision: i64,
+) -> Result<Plan> {
+    ensure!(
+        remote == checkout.remote && branch == checkout.branch,
+        "Checkout changed. Call plan_read in the current worktree."
+    );
+    check_name(db, checkout, branch, name)?;
     if let Some(current) = selected(db, checkout, session)? {
         ensure!(
             name.unwrap_or(DEFAULT) == current,
             "This session selected a different plan. Call plan_read or switch with plan_select."
         );
     }
-    Ok(())
+    let plan = latest(db, remote, branch, name, true)?;
+    ensure!(
+        plan.revision == revision,
+        "Revision conflict. Call plan_read and reconcile changes before retrying."
+    );
+    Ok(plan)
 }
 
 pub fn update(
@@ -346,21 +368,20 @@ pub fn update(
     changes: Plan,
 ) -> Result<Plan> {
     ensure!(
-        changes.remote == checkout.remote && changes.branch == checkout.branch,
-        "Checkout changed. Call plan_read in the current worktree."
-    );
-    ensure!(
         changes.overview.is_some() || changes.details.is_some(),
         "Provide overview or details"
     );
     let name = changes.name.as_deref();
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    check_selection(&tx, checkout, session, name)?;
-    let mut plan = latest(&tx, &checkout.remote, &checkout.branch, name, true)?;
-    ensure!(
-        plan.revision == changes.revision,
-        "Revision conflict. Call plan_read and reconcile changes before retrying."
-    );
+    let mut plan = load_for_write(
+        &tx,
+        checkout,
+        session,
+        &changes.remote,
+        &changes.branch,
+        name,
+        changes.revision,
+    )?;
     plan.overview = changes.overview.or(plan.overview);
     ensure!(
         plan.overview
@@ -396,6 +417,52 @@ fn remember_root(db: &Connection, checkout: &Checkout, name: Option<&str>) -> Re
     Ok(())
 }
 
+pub fn archive(
+    db: &mut Connection,
+    checkout: &Checkout,
+    session: Option<&str>,
+    target: Archive,
+) -> Result<Plan> {
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let name = target.name.as_deref();
+    let plan = load_for_write(
+        &tx,
+        checkout,
+        session,
+        &target.remote,
+        &target.branch,
+        name,
+        target.revision,
+    )?;
+    ensure!(
+        plan.overview.is_some(),
+        "There is no active plan to archive"
+    );
+    archive_active(&tx, [&plan.remote, &plan.branch, name.unwrap_or(DEFAULT)])?;
+    let archived = latest(&tx, &plan.remote, &plan.branch, name, false)?;
+    tx.commit()?;
+    Ok(archived)
+}
+
+fn archive_active(db: &Connection, key: [&str; 3]) -> Result<()> {
+    // An empty revision hides the old contents and invalidates outstanding edits.
+    db.execute(
+        "INSERT INTO revisions (remote_url, branch, name, revision, archived_at)
+         SELECT remote_url, branch, name, revision + 1, unixepoch() FROM revisions
+         WHERE remote_url=?1 AND branch=?2 AND name=?3 ORDER BY revision DESC LIMIT 1",
+        key,
+    )?;
+    db.execute(
+        "DELETE FROM worktrees WHERE remote_url=?1 AND branch=?2 AND name=?3",
+        key,
+    )?;
+    db.execute(
+        "DELETE FROM selections WHERE remote_url=?1 AND branch=?2 AND name=?3",
+        key,
+    )?;
+    Ok(())
+}
+
 pub fn archive_missing(db: &mut Connection, dry_run: bool) -> Result<()> {
     let keys = db
         .prepare("SELECT DISTINCT remote_url, branch, name FROM worktrees")?
@@ -409,7 +476,7 @@ pub fn archive_missing(db: &mut Connection, dry_run: bool) -> Result<()> {
         .collect::<rusqlite::Result<Vec<_>>>()?;
     let mut skipped = false;
     'plans: for (remote, branch, name) in keys {
-        let key = [&remote, &branch, &name];
+        let key = [remote.as_str(), branch.as_str(), name.as_str()];
         // A deferred transaction leaves writers free during filesystem checks. SQLite
         // refuses the archive if another process changed the snapshot in the meantime.
         let tx = db.transaction()?;
@@ -441,21 +508,7 @@ pub fn archive_missing(db: &mut Connection, dry_run: bool) -> Result<()> {
             println!("Would archive {remote} {label}");
             continue;
         }
-        // An empty revision hides the old contents and invalidates outstanding edits.
-        tx.execute(
-            "INSERT INTO revisions (remote_url, branch, name, revision, archived_at)
-             SELECT remote_url, branch, name, revision + 1, unixepoch() FROM revisions
-             WHERE remote_url=?1 AND branch=?2 AND name=?3 ORDER BY revision DESC LIMIT 1",
-            key,
-        )?;
-        tx.execute(
-            "DELETE FROM worktrees WHERE remote_url=?1 AND branch=?2 AND name=?3",
-            key,
-        )?;
-        tx.execute(
-            "DELETE FROM selections WHERE remote_url=?1 AND branch=?2 AND name=?3",
-            key,
-        )?;
+        archive_active(&tx, key)?;
         tx.commit()?;
         println!("Archived {remote} {label}");
     }

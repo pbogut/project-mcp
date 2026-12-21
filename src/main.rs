@@ -18,7 +18,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use checkout::{Checkout, LocalGit};
-use store::{Parent, Plan, Plans};
+use store::{Archive, Parent, Plan, Plans};
 
 /// Run a local plan MCP server over stdio in the current Git worktree.
 #[derive(Parser)]
@@ -230,6 +230,22 @@ impl Server {
         meta: RequestMetaObject,
     ) -> Result<Json<Plan>, String> {
         self.run(move |db, checkout| store::update(db, checkout, session_id(&meta), changes))
+            .await
+    }
+
+    /// Archive a finished plan on the current branch. Copy remote, branch, name if present
+    /// and revision from plan_read. Keeps history and clears this plan's session selections.
+    #[tool(annotations(
+        read_only_hint = false,
+        destructive_hint = true,
+        open_world_hint = false
+    ))]
+    async fn plan_archive(
+        &self,
+        Parameters(target): Parameters<Archive>,
+        meta: RequestMetaObject,
+    ) -> Result<Json<Plan>, String> {
+        self.run(move |db, checkout| store::archive(db, checkout, session_id(&meta), target))
             .await
     }
 }

@@ -351,6 +351,58 @@ fn anonymous_clients_use_explicit_names_without_shared_selection() {
 }
 
 #[test]
+fn manual_archive_isolates_tasks_and_clears_their_selections() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = repo(tmp.path(), "dotfiles");
+    git(&dir, &["switch", "-c", "master"]);
+    let mut a = Client::start(tmp.path(), &dir);
+    let mut b = Client::start(tmp.path(), &dir);
+    a.session = Some("ses_a");
+    b.session = Some("ses_b");
+    a.select("keyboard");
+    let stale = a.save("Keys", "Old bindings");
+    b.select("keyboard");
+    let saved = b.save("Shortcuts", "New bindings");
+    let key = |p: &Value| {
+        json!({
+            "remote": p["remote"], "branch": p["branch"], "name": p["name"], "revision": p["revision"]
+        })
+    };
+    assert_eq!(a.call("plan_archive", key(&stale))["isError"], true);
+    b.select("editor");
+    let editor = b.save("Editor", "Settings");
+    assert_eq!(b.call("plan_archive", key(&saved))["isError"], true);
+    let mut wrong = key(&saved);
+    wrong["name"] = Value::Null;
+    assert_eq!(a.call("plan_archive", wrong)["isError"], true);
+    let mut wrong = key(&saved);
+    wrong["remote"] = json!("git@example.test:other.git");
+    assert_eq!(a.call("plan_archive", wrong)["isError"], true);
+    git(&dir, &["switch", "-c", "master--clock"]);
+    assert_eq!(a.call("plan_archive", key(&saved))["isError"], true);
+    git(&dir, &["switch", "-c", "master"]);
+    let mut c = Client::start(tmp.path(), &dir);
+    c.session = Some("ses_c");
+    assert_eq!(c.select("keyboard"), saved);
+    let blank = a.content("plan_archive", key(&saved));
+    assert_eq!(blank["revision"], 3);
+    assert!(blank["overview"].is_null());
+    assert_eq!(a.call("plan_read", json!({}))["isError"], true);
+    assert_eq!(c.call("plan_read", json!({}))["isError"], true);
+    assert_eq!(b.read(), editor);
+    assert_eq!(b.content("plan_list", json!({}))["plans"], json!([editor]));
+    assert_eq!(c.call("plan_update", saved)["isError"], true);
+    assert_eq!(a.call("plan_archive", key(&blank))["isError"], true);
+    assert_eq!(c.select("keyboard"), blank);
+    assert!(
+        c.content("plan_read", json!({"details":true}))
+            .get("details")
+            .is_none()
+    );
+    assert_eq!(c.save("New work", "Notes")["revision"], 4);
+}
+
+#[test]
 fn plan_mode_and_independent_backends() {
     let tmp = tempfile::tempdir().unwrap();
     let state = tmp.path();

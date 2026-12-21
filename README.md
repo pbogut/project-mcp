@@ -108,7 +108,15 @@ commit outside the parent's history. After integrating a change, record what
 landed and the commit in the current plan. When resuming the parent, review
 the child notes and update the parent checklist.
 
-## Archive missing worktrees
+## Archive a finished task
+
+For a checkout you keep, call `plan_archive` with `remote`, `branch`,
+`revision` and `name` if present from `plan_read`. The same checks as
+`plan_update` protect against stale edits and archiving the wrong task.
+Archiving removes the plan from `plan_list` and clears its selection in
+every session. Other plans on that branch stay active.
+
+### Archive missing worktrees
 
 Run these commands from any directory:
 
@@ -123,5 +131,5 @@ the plan active even if you switched branches or removed `.git`. A filesystem
 error skips the plan and sets a nonzero exit status. If you moved a checkout,
 read the plan there first so the server knows its new location.
 
-Archiving hides the plan and preserves its history in SQLite. Reusing the
-branch starts with a blank plan.
+Both archive methods preserve history in SQLite. Reusing the branch or task
+name starts with a blank plan and continues the revision count.
