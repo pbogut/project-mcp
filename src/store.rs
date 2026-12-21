@@ -68,6 +68,12 @@ pub fn open(path: &Path) -> Result<Connection> {
         }
         tx.pragma_update(None, "user_version", 1)?;
     }
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS selections (
+             remote_url TEXT NOT NULL, branch TEXT NOT NULL, session TEXT NOT NULL, name TEXT NOT NULL,
+             PRIMARY KEY (remote_url, branch, session)
+         );",
+    )?;
     tx.commit()?;
     Ok(db)
 }
@@ -107,7 +113,7 @@ fn check_name(
     let Some(name) = name else {
         ensure!(
             !checkout.requires_name(branch),
-            "{branch} needs a named plan. Call plan_list and choose a descriptive name for this task."
+            "{branch} needs a named plan. Use plan_list, then plan_select with a matching or new descriptive name. Without session metadata, pass name on every call."
         );
         return Ok(());
     };
@@ -118,8 +124,8 @@ fn check_name(
     if !checkout.requires_name(branch) {
         // A former default branch can still have open, explicitly named tasks.
         ensure!(
-            name != DEFAULT
-                && latest(db, &checkout.remote, branch, Some(name), false)?
+            name == DEFAULT
+                || latest(db, &checkout.remote, branch, Some(name), false)?
                     .overview
                     .is_some(),
             "This branch uses a single plan. Omit name."
@@ -144,8 +150,13 @@ pub fn list(db: &Connection, checkout: &Checkout, branch: &str, details: bool) -
     let mut plans = Vec::new();
     for row in query.query_map([&checkout.remote, branch], |r| r.get::<_, String>(0))? {
         let name = row?;
-        let name = (requires_name || name != DEFAULT).then_some(name.as_str());
-        plans.push(latest(db, &checkout.remote, branch, name, details)?);
+        plans.push(latest(db, &checkout.remote, branch, Some(&name), details)?);
+    }
+    if !requires_name
+        && let [only] = plans.as_mut_slice()
+        && only.name.as_deref() == Some(DEFAULT)
+    {
+        only.name = None;
     }
     Ok(Plans {
         remote: checkout.remote.clone(),
@@ -179,11 +190,14 @@ pub fn parent(
             choices: None,
         });
     };
-    if checkout.requires_name(branch) && name.is_none() {
-        return Ok(Parent {
-            parent: None,
-            choices: Some(list(db, checkout, branch, false)?),
-        });
+    if name.is_none() {
+        let choices = list(db, checkout, branch, false)?;
+        if choices.requires_name || choices.plans.iter().any(|plan| plan.name.is_some()) {
+            return Ok(Parent {
+                parent: None,
+                choices: Some(choices),
+            });
+        }
     }
     check_name(db, checkout, branch, name)?;
     Ok(Parent {
@@ -222,14 +236,73 @@ pub fn children(
     Ok(children)
 }
 
+fn selected(db: &Connection, checkout: &Checkout, session: Option<&str>) -> Result<Option<String>> {
+    let Some(session) = session else {
+        return Ok(None);
+    };
+    // Ignore unsaved drafts if this branch stopped being the default.
+    Ok(db
+        .query_row(
+            "SELECT name FROM selections WHERE remote_url=?1 AND branch=?2 AND session=?3
+             AND (?4 OR name IN (SELECT name FROM worktrees WHERE remote_url=?1 AND branch=?2))",
+            params![
+                checkout.remote,
+                checkout.branch,
+                session,
+                checkout.requires_name(&checkout.branch)
+            ],
+            |r| r.get(0),
+        )
+        .optional()?)
+}
+
+fn remember_selection(
+    db: &Connection,
+    checkout: &Checkout,
+    session: &str,
+    name: &str,
+) -> Result<()> {
+    db.execute(
+        "INSERT INTO selections (remote_url, branch, session, name) VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT (remote_url, branch, session) DO UPDATE SET name=excluded.name",
+        params![checkout.remote, checkout.branch, session, name],
+    )?;
+    Ok(())
+}
+
+pub fn select(
+    db: &mut Connection,
+    checkout: &Checkout,
+    session: Option<&str>,
+    name: &str,
+) -> Result<Plan> {
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    check_name(&tx, checkout, &checkout.branch, Some(name))?;
+    let plan = latest(&tx, &checkout.remote, &checkout.branch, Some(name), false)?;
+    if let Some(session) = session {
+        remember_selection(&tx, checkout, session, name)?;
+    }
+    if plan.overview.is_some() {
+        remember_root(&tx, checkout, Some(name))?;
+    }
+    tx.commit()?;
+    Ok(plan)
+}
+
 pub fn read(
     db: &mut Connection,
     checkout: &Checkout,
+    session: Option<&str>,
     name: Option<&str>,
     details: bool,
 ) -> Result<Plan> {
-    check_name(db, checkout, &checkout.branch, name)?;
     let tx = db.transaction()?;
+    let selection = selected(&tx, checkout, session)?;
+    let selection = selection
+        .as_deref()
+        .filter(|s| *s != DEFAULT || checkout.requires_name(&checkout.branch));
+    let name = name.or(selection);
+    check_name(&tx, checkout, &checkout.branch, name)?;
     let known: bool = tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM worktrees WHERE remote_url=?1 AND branch=?2 AND name=?3 AND root=?4)",
         params![checkout.remote, checkout.branch, name.unwrap_or(DEFAULT), checkout.root],
@@ -250,7 +323,28 @@ pub fn read(
     Ok(plan)
 }
 
-pub fn update(db: &mut Connection, checkout: &Checkout, changes: Plan) -> Result<Plan> {
+fn check_selection(
+    db: &Connection,
+    checkout: &Checkout,
+    session: Option<&str>,
+    name: Option<&str>,
+) -> Result<()> {
+    check_name(db, checkout, &checkout.branch, name)?;
+    if let Some(current) = selected(db, checkout, session)? {
+        ensure!(
+            name.unwrap_or(DEFAULT) == current,
+            "This session selected a different plan. Call plan_read or switch with plan_select."
+        );
+    }
+    Ok(())
+}
+
+pub fn update(
+    db: &mut Connection,
+    checkout: &Checkout,
+    session: Option<&str>,
+    changes: Plan,
+) -> Result<Plan> {
     ensure!(
         changes.remote == checkout.remote && changes.branch == checkout.branch,
         "Checkout changed. Call plan_read in the current worktree."
@@ -261,7 +355,7 @@ pub fn update(db: &mut Connection, checkout: &Checkout, changes: Plan) -> Result
     );
     let name = changes.name.as_deref();
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    check_name(&tx, checkout, &checkout.branch, name)?;
+    check_selection(&tx, checkout, session, name)?;
     let mut plan = latest(&tx, &checkout.remote, &checkout.branch, name, true)?;
     ensure!(
         plan.revision == changes.revision,
@@ -281,6 +375,9 @@ pub fn update(db: &mut Connection, checkout: &Checkout, changes: Plan) -> Result
         params![plan.remote, plan.branch, name.unwrap_or(DEFAULT), plan.revision, plan.overview, plan.details],
     )?;
     remember_root(&tx, checkout, name)?;
+    if let (Some(session), Some(name)) = (session, name) {
+        remember_selection(&tx, checkout, session, name)?;
+    }
     tx.commit()?;
     plan.details = None;
     Ok(plan)
@@ -353,6 +450,10 @@ pub fn archive_missing(db: &mut Connection, dry_run: bool) -> Result<()> {
         )?;
         tx.execute(
             "DELETE FROM worktrees WHERE remote_url=?1 AND branch=?2 AND name=?3",
+            key,
+        )?;
+        tx.execute(
+            "DELETE FROM selections WHERE remote_url=?1 AND branch=?2 AND name=?3",
             key,
         )?;
         tx.commit()?;
@@ -435,16 +536,16 @@ mod tests {
             root: "/repo".into(),
             default_branch: None,
         };
-        let mut first = read(&mut a, &checkout, None, false)?;
+        let mut first = read(&mut a, &checkout, None, None, false)?;
         first.overview = Some("Draft".into());
         first.details = Some("Why".into());
-        let mut stale = update(&mut a, &checkout, first)?;
-        let mut next = read(&mut b, &checkout, None, false)?;
+        let mut stale = update(&mut a, &checkout, None, first)?;
+        let mut next = read(&mut b, &checkout, None, None, false)?;
         next.overview = Some("Ready".into());
-        update(&mut b, &checkout, next)?;
+        update(&mut b, &checkout, None, next)?;
         stale.overview = Some("Old".into());
-        assert!(update(&mut a, &checkout, stale).is_err());
-        let current = read(&mut a, &checkout, None, true)?;
+        assert!(update(&mut a, &checkout, None, stale).is_err());
+        let current = read(&mut a, &checkout, None, None, true)?;
         assert_eq!(current.overview.as_deref(), Some("Ready"));
         assert_eq!(current.details.as_deref(), Some("Why"));
         assert_eq!(current.revision, 2);

@@ -10,8 +10,8 @@ use std::{
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use rmcp::{
-    Json, ServerHandler, ServiceExt, handler::server::wrapper::Parameters, tool, tool_handler,
-    tool_router,
+    Json, ServerHandler, ServiceExt, handler::server::wrapper::Parameters,
+    model::RequestMetaObject, tool, tool_handler, tool_router,
 };
 use rusqlite::Connection;
 use schemars::JsonSchema;
@@ -56,6 +56,19 @@ struct Server {
     db: Arc<Mutex<Connection>>,
 }
 
+fn session_id(meta: &RequestMetaObject) -> Option<&str> {
+    meta.get("ai.opencode/sessionID")?
+        .as_str()
+        .filter(|id| !id.trim().is_empty())
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct Select {
+    /// Existing task name or a new descriptive name, such as waybar-clock.
+    name: String,
+}
+
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct Read {
@@ -89,8 +102,9 @@ struct Children {
 #[tool_handler(
     name = "plan-mcp",
     instructions = "Use plan_read when starting or resuming feature work, including after compaction. \
-    On main, master or the default branch, use plan_list to find a matching plan or choose a \
-    descriptive name from your assignment without asking the user. Other branches use one unnamed plan. \
+    On main, master or the default branch, use plan_list and plan_select if no plan is selected \
+    or the task changes. Resume matching work or choose a new descriptive name from the assignment \
+    without asking the user. Copy the name into updates. Other branches use one unnamed plan. \
     In Plan mode, use plan_update to create and revise local planning notes. Stay in Plan mode for this. \
     Saving a plan never edits the checkout or authorizes implementation. Keep the overview current \
     after decisions, completed steps and verification. Read details before replacing them. \
@@ -128,16 +142,42 @@ impl Server {
             .await
     }
 
-    /// Read the current Git branch's plan. A null overview means no active plan.
+    /// Select a named plan for this session, or start a new one. Use plan_update to save it.
+    /// Clients without session metadata must pass name on each read and update.
+    #[tool(annotations(
+        destructive_hint = false,
+        idempotent_hint = true,
+        open_world_hint = false
+    ))]
+    async fn plan_select(
+        &self,
+        Parameters(input): Parameters<Select>,
+        meta: RequestMetaObject,
+    ) -> Result<Json<Plan>, String> {
+        self.run(move |db, checkout| store::select(db, checkout, session_id(&meta), &input.name))
+            .await
+    }
+
+    /// Read this session's plan, or inspect a plan by name. A null overview means no active plan.
     /// Records this worktree folder for archive checks without changing the plan.
     #[tool(annotations(
         destructive_hint = false,
         idempotent_hint = true,
         open_world_hint = false
     ))]
-    async fn plan_read(&self, Parameters(input): Parameters<Read>) -> Result<Json<Plan>, String> {
+    async fn plan_read(
+        &self,
+        Parameters(input): Parameters<Read>,
+        meta: RequestMetaObject,
+    ) -> Result<Json<Plan>, String> {
         self.run(move |db, checkout| {
-            store::read(db, checkout, input.name.as_deref(), input.details)
+            store::read(
+                db,
+                checkout,
+                session_id(&meta),
+                input.name.as_deref(),
+                input.details,
+            )
         })
         .await
     }
@@ -187,8 +227,9 @@ impl Server {
     async fn plan_update(
         &self,
         Parameters(changes): Parameters<Plan>,
+        meta: RequestMetaObject,
     ) -> Result<Json<Plan>, String> {
-        self.run(move |db, checkout| store::update(db, checkout, changes))
+        self.run(move |db, checkout| store::update(db, checkout, session_id(&meta), changes))
             .await
     }
 }

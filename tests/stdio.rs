@@ -55,6 +55,7 @@ fn commit(path: &Path, message: &str) {
 struct Client {
     process: Child,
     output: BufReader<ChildStdout>,
+    session: Option<&'static str>,
 }
 
 impl Client {
@@ -66,7 +67,11 @@ impl Client {
             .spawn()
             .unwrap();
         let output = BufReader::new(process.stdout.take().unwrap());
-        let mut client = Self { process, output };
+        let mut client = Self {
+            process,
+            output,
+            session: None,
+        };
         let result = client.request("server/discover", json!({}));
         assert!(
             result["instructions"]
@@ -83,6 +88,9 @@ impl Client {
             "io.modelcontextprotocol/clientInfo": {"name": "test", "version": "1"},
             "io.modelcontextprotocol/clientCapabilities": {}
         });
+        if let Some(session) = self.session {
+            params["_meta"]["ai.opencode/sessionID"] = json!(session);
+        }
         let msg = json!({"jsonrpc":"2.0", "id":1, "method":method, "params":params});
         writeln!(self.process.stdin.as_mut().unwrap(), "{msg}").unwrap();
         let mut line = String::new();
@@ -111,6 +119,10 @@ impl Client {
         plan["overview"] = json!(overview);
         plan["details"] = json!(details);
         self.content("plan_update", plan)
+    }
+
+    fn select(&mut self, name: &str) -> Value {
+        self.content("plan_select", json!({"name":name}))
     }
 }
 
@@ -230,6 +242,112 @@ fn archive_missing_only_checks_the_roots_for_each_name() {
     let list = client.content("plan_list", json!({}));
     assert_eq!(list["plans"].as_array().unwrap().len(), 1);
     assert_eq!(list["plans"][0]["name"], "neovim");
+}
+
+#[test]
+fn named_tasks_remain_available_when_the_default_changes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = repo(tmp.path(), "dotfiles");
+    git(
+        &dir,
+        &[
+            "symbolic-ref",
+            "refs/remotes/origin/HEAD",
+            "refs/remotes/origin/trunk",
+        ],
+    );
+    git(&dir, &["switch", "-c", "trunk"]);
+    let mut client = Client::start(tmp.path(), &dir);
+    for name in ["default", "other"] {
+        let mut plan = client.select(name);
+        plan["overview"] = json!(name);
+        client.content("plan_update", plan);
+    }
+    client.session = Some("ses_draft");
+    client.select("draft");
+    git(
+        &dir,
+        &["symbolic-ref", "--delete", "refs/remotes/origin/HEAD"],
+    );
+    assert_eq!(client.read()["overview"], "default");
+    let plan = client.content("plan_read", json!({"name":"default"}));
+    assert_eq!(plan["overview"], "default");
+    assert_eq!(client.content("plan_update", plan)["revision"], 2);
+    git(&dir, &["switch", "-c", "trunk--layout"]);
+    let parent = client.content("plan_parent", json!({}));
+    assert_eq!(parent["choices"]["plans"][0]["name"], "default");
+    assert_eq!(parent["choices"]["plans"][1]["name"], "other");
+}
+
+#[test]
+fn session_selection_survives_restarts_and_stays_with_its_task() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = repo(tmp.path(), "dotfiles");
+    git(&dir, &["switch", "-c", "master"]);
+    let mut shared = Client::start(tmp.path(), &dir);
+    shared.session = Some("ses_a");
+    let draft = shared.select("waybar");
+    assert_eq!(draft["revision"], 0);
+    assert_eq!(shared.read(), draft);
+    let waybar = shared.save("Add a clock", "12-hour");
+
+    shared.session = Some("ses_b");
+    assert_eq!(shared.call("plan_read", json!({}))["isError"], true);
+    shared.select("neovim");
+    let neovim = shared.save("Enable LSP", "rust-analyzer");
+    assert_eq!(
+        shared.content("plan_read", json!({"name":"waybar"})),
+        waybar
+    );
+    assert_eq!(shared.call("plan_update", waybar.clone())["isError"], true);
+    assert_eq!(shared.read(), neovim);
+
+    let mut other = Client::start(tmp.path(), &dir);
+    other.session = Some("ses_a");
+    assert_eq!(other.read(), waybar);
+    other.select("neovim");
+    shared.session = Some("ses_a");
+    assert_eq!(shared.read(), neovim);
+    assert_eq!(shared.call("plan_update", waybar.clone())["isError"], true);
+    shared.select("waybar");
+    drop(shared);
+    let mut resumed = Client::start(tmp.path(), &dir);
+    resumed.session = Some("ses_a");
+    assert_eq!(resumed.read(), waybar);
+    resumed.session = Some("ses_b");
+    assert_eq!(resumed.read(), neovim);
+    git(
+        &dir,
+        &["remote", "set-url", "origin", "git@example.test:other.git"],
+    );
+    assert_eq!(resumed.call("plan_read", json!({}))["isError"], true);
+    git(
+        &dir,
+        &["remote", "set-url", "origin", "git@example.test:shop.git"],
+    );
+    assert_eq!(resumed.read(), neovim);
+    git(&dir, &["switch", "-c", "main"]);
+    assert_eq!(resumed.call("plan_read", json!({}))["isError"], true);
+    git(&dir, &["switch", "-c", "feature"]);
+    assert!(resumed.read().get("name").is_none());
+    assert_eq!(
+        resumed.call("plan_select", json!({"name":"extra"}))["isError"],
+        true
+    );
+}
+
+#[test]
+fn anonymous_clients_use_explicit_names_without_shared_selection() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = repo(tmp.path(), "dotfiles");
+    git(&dir, &["switch", "-c", "main"]);
+    let mut client = Client::start(tmp.path(), &dir);
+    let mut plan = client.select("keyboard");
+    plan["overview"] = json!("Shortcuts");
+    client.content("plan_update", plan);
+    assert_eq!(client.call("plan_read", json!({}))["isError"], true);
+    let plan = client.content("plan_read", json!({"name":"keyboard"}));
+    assert_eq!(plan["overview"], "Shortcuts");
 }
 
 #[test]

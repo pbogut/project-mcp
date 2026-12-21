@@ -32,11 +32,18 @@ On `main`, `master` and the branch pointed to by the local `origin/HEAD`,
 each task needs a name. Git doesn't contact the remote. When `origin/HEAD`
 is missing, only `main` and `master` require names.
 
-Use `plan_list` to see active plans on this branch. Resume a matching task
-or choose a descriptive name such as `waybar-clock` or `neovim-lsp`.
-Pass `{"name": "waybar-clock"}` to `plan_read`. Include the returned name
-in `plan_update`. Each name has its own revision history. Plans saved before
-the upgrade on these branches appear as `default`.
+Use `plan_list` to see active plans on this branch. Call `plan_select` with
+`{"name": "waybar-clock"}` to resume that task or start a new one. The
+agent picks a descriptive name from its assignment. The first `plan_update`
+saves the plan. Each name has its own revisions. Existing plans from 0.1.0
+on these branches appear as `default`.
+
+OpenCode passes `ai.opencode/sessionID` in request metadata. The server
+remembers the selection in SQLite per session, remote and branch. Calling
+`plan_read` after compaction or a restart returns the selected task.
+An explicit `plan_read` with a different name only inspects that plan.
+Use `plan_select` to switch before editing it. Clients without a session ID
+must pass `name` on every read and update.
 
 Other branches have one plan. Omit the name. If the default branch changes,
 existing named plans on the former default remain accessible by name.
