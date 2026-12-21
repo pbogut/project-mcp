@@ -122,6 +122,117 @@ impl Drop for Client {
 }
 
 #[test]
+fn default_branches_need_distinct_names_and_features_keep_one_plan() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = repo(tmp.path(), "dotfiles");
+    git(
+        &dir,
+        &[
+            "symbolic-ref",
+            "refs/remotes/origin/HEAD",
+            "refs/remotes/origin/stable/release",
+        ],
+    );
+    let mut client = Client::start(tmp.path(), &dir);
+    for branch in ["main", "master", "stable/release"] {
+        git(&dir, &["switch", "-c", branch]);
+        let list = client.content("plan_list", json!({}));
+        assert_eq!(list["requires_name"], true);
+        assert_eq!(list["plans"], json!([]));
+        assert_eq!(client.call("plan_read", json!({}))["isError"], true);
+        for invalid in ["", "  ", " tabs", "bad\nname"] {
+            assert_eq!(
+                client.call("plan_read", json!({"name":invalid}))["isError"],
+                true
+            );
+        }
+        for name in ["waybar", "neovim"] {
+            let mut plan = client.content("plan_read", json!({"name":name}));
+            assert_eq!(plan["revision"], 0);
+            assert_eq!(plan["name"], name);
+            plan["overview"] = json!(name);
+            plan["details"] = json!("long notes");
+            let mut unnamed = plan.clone();
+            unnamed.as_object_mut().unwrap().remove("name");
+            assert_eq!(client.call("plan_update", unnamed)["isError"], true);
+            assert_eq!(client.content("plan_update", plan)["revision"], 1);
+        }
+        let list = client.content("plan_list", json!({}));
+        assert_eq!(list["plans"].as_array().unwrap().len(), 2);
+        assert_eq!(list["plans"][0]["overview"], "neovim");
+        assert_eq!(list["plans"][1]["overview"], "waybar");
+        assert!(list["plans"][0].get("details").is_none());
+    }
+
+    git(
+        &dir,
+        &["symbolic-ref", "--delete", "refs/remotes/origin/HEAD"],
+    );
+    let old = client.content("plan_read", json!({"name":"waybar"}));
+    assert_eq!(old["overview"], "waybar");
+    assert_eq!(
+        client.call("plan_read", json!({"name":"new-task"}))["isError"],
+        true
+    );
+    git(&dir, &["switch", "-c", "feature/main"]);
+    assert_eq!(
+        client.content("plan_list", json!({}))["requires_name"],
+        false
+    );
+    assert_eq!(
+        client.call("plan_read", json!({"name":"waybar"}))["isError"],
+        true
+    );
+    assert!(client.save("Feature", "notes").get("name").is_none());
+}
+
+#[test]
+fn child_can_discover_named_parent_plans_without_selecting_one() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = repo(tmp.path(), "dotfiles");
+    git(&dir, &["switch", "-c", "master"]);
+    let mut client = Client::start(tmp.path(), &dir);
+    for name in ["waybar", "neovim"] {
+        let mut plan = client.content("plan_read", json!({"name":name}));
+        plan["overview"] = json!(name);
+        plan["details"] = json!(format!("Details for {name}"));
+        client.content("plan_update", plan);
+    }
+    git(&dir, &["switch", "-c", "master--clock"]);
+    let parent = client.content("plan_parent", json!({}));
+    assert_eq!(parent["choices"]["plans"].as_array().unwrap().len(), 2);
+    assert!(parent["choices"]["plans"][0].get("details").is_none());
+    let parent = client.content("plan_parent", json!({"name":"waybar","details":true}));
+    assert_eq!(parent["parent"]["details"], "Details for waybar");
+    assert_eq!(
+        client.call("plan_update", parent["parent"].clone())["isError"],
+        true
+    );
+    assert!(client.save("Clock", "notes").get("name").is_none());
+}
+
+#[test]
+fn archive_missing_only_checks_the_roots_for_each_name() {
+    let tmp = tempfile::tempdir().unwrap();
+    let state = tmp.path();
+    let first = repo(state, "shop");
+    let second = repo(state, "another");
+    for (dir, name) in [(&first, "waybar"), (&second, "neovim")] {
+        git(dir, &["switch", "-c", "main"]);
+        let mut client = Client::start(state, dir);
+        let mut plan = client.content("plan_read", json!({"name":name}));
+        plan["overview"] = json!(name);
+        client.content("plan_update", plan);
+    }
+    std::fs::remove_dir_all(&first).unwrap();
+    assert!(archive(state, false).contains("main waybar"));
+    let mut client = Client::start(state, &second);
+    let list = client.content("plan_list", json!({}));
+    assert_eq!(list["plans"].as_array().unwrap().len(), 1);
+    assert_eq!(list["plans"][0]["name"], "neovim");
+}
+
+#[test]
 fn plan_mode_and_independent_backends() {
     let tmp = tempfile::tempdir().unwrap();
     let state = tmp.path();

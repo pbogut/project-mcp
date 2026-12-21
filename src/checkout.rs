@@ -16,9 +16,14 @@ pub struct Checkout {
     pub remote: String,
     pub branch: String,
     pub root: String,
+    pub default_branch: Option<String>,
 }
 
 impl Checkout {
+    pub fn requires_name(&self, branch: &str) -> bool {
+        matches!(branch, "main" | "master") || self.default_branch.as_deref() == Some(branch)
+    }
+
     pub fn current() -> Result<Self> {
         let root = git(
             &["rev-parse", "--show-toplevel"],
@@ -39,10 +44,18 @@ impl Checkout {
             safe_remote(&remote),
             "Use an origin URL without embedded credentials or query parameters"
         );
+        // Use the local symbolic ref. Some bare clones don't have one.
+        let default_branch = git(
+            &["symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"],
+            "No recorded default branch",
+        )
+        .ok()
+        .and_then(|head| head.strip_prefix("refs/remotes/origin/").map(str::to_owned));
         Ok(Self {
             remote,
             branch: branch.to_owned(),
             root,
+            default_branch,
         })
     }
 

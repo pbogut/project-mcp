@@ -1,8 +1,8 @@
 # plan-mcp
 
-Keep a feature plan across sessions and context compaction. Each Git branch has
-its own plan, keyed by the exact `git remote get-url origin` output and full
-local branch name. Plans stay on this machine, outside the checkout.
+Keep plans across sessions and context compaction. Plans use the exact
+`git remote get-url origin` output, full local branch name and, on default
+branches, a task name. Plans stay on this machine, outside the checkout.
 
 ## Run
 
@@ -26,6 +26,21 @@ server's working directory. Use a named branch and an `origin` URL without
 embedded credentials. Different URL spellings, including SSH and HTTPS,
 produce separate plans.
 
+## Parallel tasks on a default branch
+
+On `main`, `master` and the branch pointed to by the local `origin/HEAD`,
+each task needs a name. Git doesn't contact the remote. When `origin/HEAD`
+is missing, only `main` and `master` require names.
+
+Use `plan_list` to see active plans on this branch. Resume a matching task
+or choose a descriptive name such as `waybar-clock` or `neovim-lsp`.
+Pass `{"name": "waybar-clock"}` to `plan_read`. Include the returned name
+in `plan_update`. Each name has its own revision history. Plans saved before
+the upgrade on these branches appear as `default`.
+
+Other branches have one plan. Omit the name. If the default branch changes,
+existing named plans on the former default remain accessible by name.
+
 ## Plan mode
 
 Use these tools in Plan mode. Saving a plan leaves project files and Git
@@ -34,7 +49,7 @@ The host still controls tool permissions.
 
 1. Call `plan_read` on startup and after compaction. `overview: null` means
    there's no active plan. Pass `details: true` for the Markdown notes.
-2. Call `plan_update` with the returned `remote`, `branch` and `revision`.
+2. Call `plan_update` with `remote`, `branch`, `revision` and `name` if present.
    Include a short `overview` for a new plan. For example:
 
    ```json
@@ -66,8 +81,8 @@ and `feature/checkout--receipt` are children of `feature/checkout`. Each has
 its own editable plan. The worktree folder name can be anything.
 
 - In a child, call `plan_parent` for the current parent overview. Use
-  `{"details": true}` for the full plan. The child can do this before it has
-  a plan of its own.
+  `{"details": true}` for the full plan. For a parent with named plans, pick
+  from `choices.plans` and call `plan_parent` with the matching `name`.
 - In the parent, call `plan_children` for active child overviews. Pass
   `{"branch": "feature/checkout--tax"}` to include that child's Markdown.
 

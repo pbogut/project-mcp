@@ -13,6 +13,9 @@ pub struct Plan {
     /// Copy remote, branch and revision from plan_read. They must match this checkout.
     pub remote: String,
     pub branch: String,
+    /// Copy the name when present. Omit for a single-plan branch.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
     pub revision: i64,
     /// Brief goal, progress, blockers and next action. Required for a new plan.
     pub overview: Option<String>,
@@ -88,9 +91,67 @@ fn latest(
     Ok(Plan {
         remote: remote.into(),
         branch: branch.into(),
+        name: name.map(str::to_owned),
         revision,
         overview,
         details,
+    })
+}
+
+fn check_name(
+    db: &Connection,
+    checkout: &Checkout,
+    branch: &str,
+    name: Option<&str>,
+) -> Result<()> {
+    let Some(name) = name else {
+        ensure!(
+            !checkout.requires_name(branch),
+            "{branch} needs a named plan. Call plan_list and choose a descriptive name for this task."
+        );
+        return Ok(());
+    };
+    ensure!(
+        !name.is_empty() && name == name.trim() && !name.chars().any(char::is_control),
+        "Use a nonempty plan name without control characters or surrounding whitespace"
+    );
+    if !checkout.requires_name(branch) {
+        // A former default branch can still have open, explicitly named tasks.
+        ensure!(
+            name != DEFAULT
+                && latest(db, &checkout.remote, branch, Some(name), false)?
+                    .overview
+                    .is_some(),
+            "This branch uses a single plan. Omit name."
+        );
+    }
+    Ok(())
+}
+
+#[derive(Serialize, JsonSchema)]
+pub struct Plans {
+    pub remote: String,
+    pub branch: String,
+    pub requires_name: bool,
+    pub plans: Vec<Plan>,
+}
+
+pub fn list(db: &Connection, checkout: &Checkout, branch: &str, details: bool) -> Result<Plans> {
+    let requires_name = checkout.requires_name(branch);
+    let mut query = db.prepare(
+        "SELECT DISTINCT name FROM worktrees WHERE remote_url = ?1 AND branch = ?2 ORDER BY name",
+    )?;
+    let mut plans = Vec::new();
+    for row in query.query_map([&checkout.remote, branch], |r| r.get::<_, String>(0))? {
+        let name = row?;
+        let name = (requires_name || name != DEFAULT).then_some(name.as_str());
+        plans.push(latest(db, &checkout.remote, branch, name, details)?);
+    }
+    Ok(Plans {
+        remote: checkout.remote.clone(),
+        branch: branch.into(),
+        requires_name,
+        plans,
     })
 }
 
@@ -102,13 +163,33 @@ fn parent_of(branch: &str) -> Option<&str> {
 #[derive(Serialize, JsonSchema)]
 pub struct Parent {
     pub parent: Option<Plan>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub choices: Option<Plans>,
 }
 
-pub fn parent(db: &Connection, checkout: &Checkout, details: bool) -> Result<Parent> {
-    let parent = parent_of(&checkout.branch)
-        .map(|branch| latest(db, &checkout.remote, branch, None, details))
-        .transpose()?;
-    Ok(Parent { parent })
+pub fn parent(
+    db: &Connection,
+    checkout: &Checkout,
+    name: Option<&str>,
+    details: bool,
+) -> Result<Parent> {
+    let Some(branch) = parent_of(&checkout.branch) else {
+        return Ok(Parent {
+            parent: None,
+            choices: None,
+        });
+    };
+    if checkout.requires_name(branch) && name.is_none() {
+        return Ok(Parent {
+            parent: None,
+            choices: Some(list(db, checkout, branch, false)?),
+        });
+    }
+    check_name(db, checkout, branch, name)?;
+    Ok(Parent {
+        parent: Some(latest(db, &checkout.remote, branch, name, details)?),
+        choices: None,
+    })
 }
 
 pub fn children(
@@ -123,10 +204,7 @@ pub fn children(
             parent_of(branch) == Some(&checkout.branch),
             "Expected a direct child branch"
         );
-        let plan = latest(&tx, &checkout.remote, branch, None, true)?;
-        if plan.overview.is_some() {
-            children.push(plan);
-        }
+        children = list(&tx, checkout, branch, true)?.plans;
     } else {
         // Only active plans have registered roots. Match branch names literally,
         // including '%' and '_' which would be wildcards in SQL LIKE.
@@ -137,7 +215,7 @@ pub fn children(
         for branch in branches {
             let branch = branch?;
             if parent_of(&branch) == Some(&checkout.branch) {
-                children.push(latest(&tx, &checkout.remote, &branch, None, false)?);
+                children.extend(list(&tx, checkout, &branch, false)?.plans);
             }
         }
     }
@@ -150,6 +228,7 @@ pub fn read(
     name: Option<&str>,
     details: bool,
 ) -> Result<Plan> {
+    check_name(db, checkout, &checkout.branch, name)?;
     let tx = db.transaction()?;
     let known: bool = tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM worktrees WHERE remote_url=?1 AND branch=?2 AND name=?3 AND root=?4)",
@@ -180,8 +259,10 @@ pub fn update(db: &mut Connection, checkout: &Checkout, changes: Plan) -> Result
         changes.overview.is_some() || changes.details.is_some(),
         "Provide overview or details"
     );
+    let name = changes.name.as_deref();
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let mut plan = latest(&tx, &checkout.remote, &checkout.branch, None, true)?;
+    check_name(&tx, checkout, &checkout.branch, name)?;
+    let mut plan = latest(&tx, &checkout.remote, &checkout.branch, name, true)?;
     ensure!(
         plan.revision == changes.revision,
         "Revision conflict. Call plan_read and reconcile changes before retrying."
@@ -197,9 +278,9 @@ pub fn update(db: &mut Connection, checkout: &Checkout, changes: Plan) -> Result
     plan.revision += 1;
     tx.execute(
         "INSERT INTO revisions (remote_url, branch, name, revision, overview, details) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-        params![plan.remote, plan.branch, DEFAULT, plan.revision, plan.overview, plan.details],
+        params![plan.remote, plan.branch, name.unwrap_or(DEFAULT), plan.revision, plan.overview, plan.details],
     )?;
-    remember_root(&tx, checkout, None)?;
+    remember_root(&tx, checkout, name)?;
     tx.commit()?;
     plan.details = None;
     Ok(plan)
@@ -352,6 +433,7 @@ mod tests {
             remote: "origin-url".into(),
             branch: "feature".into(),
             root: "/repo".into(),
+            default_branch: None,
         };
         let mut first = read(&mut a, &checkout, None, false)?;
         first.overview = Some("Draft".into());

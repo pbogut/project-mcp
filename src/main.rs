@@ -18,7 +18,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use checkout::{Checkout, LocalGit};
-use store::{Parent, Plan};
+use store::{Parent, Plan, Plans};
 
 /// Run a local plan MCP server over stdio in the current Git worktree.
 #[derive(Parser)]
@@ -59,6 +59,8 @@ struct Server {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct Read {
+    /// Plan name on main, master or the default branch. Omit on other branches.
+    name: Option<String>,
     /// Include the full Markdown notes. Defaults to the short overview.
     #[serde(default)]
     details: bool,
@@ -87,6 +89,8 @@ struct Children {
 #[tool_handler(
     name = "plan-mcp",
     instructions = "Use plan_read when starting or resuming feature work, including after compaction. \
+    On main, master or the default branch, use plan_list to find a matching plan or choose a \
+    descriptive name from your assignment without asking the user. Other branches use one unnamed plan. \
     In Plan mode, use plan_update to create and revise local planning notes. Stay in Plan mode for this. \
     Saving a plan never edits the checkout or authorizes implementation. Keep the overview current \
     after decisions, completed steps and verification. Read details before replacing them. \
@@ -117,6 +121,13 @@ impl Server {
         .map_err(|e| e.to_string())
     }
 
+    /// List this branch's active plan overviews and whether a name is required.
+    #[tool(annotations(read_only_hint = true, open_world_hint = false))]
+    async fn plan_list(&self) -> Result<Json<Plans>, String> {
+        self.run(|db, checkout| store::list(db, checkout, &checkout.branch, false))
+            .await
+    }
+
     /// Read the current Git branch's plan. A null overview means no active plan.
     /// Records this worktree folder for archive checks without changing the plan.
     #[tool(annotations(
@@ -125,19 +136,23 @@ impl Server {
         open_world_hint = false
     ))]
     async fn plan_read(&self, Parameters(input): Parameters<Read>) -> Result<Json<Plan>, String> {
-        self.run(move |db, checkout| store::read(db, checkout, None, input.details))
-            .await
+        self.run(move |db, checkout| {
+            store::read(db, checkout, input.name.as_deref(), input.details)
+        })
+        .await
     }
 
-    /// Read the parent of this parent--suffix branch. A null parent means no parent branch
-    /// can be inferred. A null overview means the parent has no active plan.
+    /// Read the parent of this parent--suffix branch. For named plans, omit name
+    /// to see choices, then pass the matching name. A null overview means no active plan.
     #[tool(annotations(read_only_hint = true, open_world_hint = false))]
     async fn plan_parent(
         &self,
         Parameters(input): Parameters<Read>,
     ) -> Result<Json<Parent>, String> {
-        self.run(move |db, checkout| store::parent(db, checkout, input.details))
-            .await
+        self.run(move |db, checkout| {
+            store::parent(db, checkout, input.name.as_deref(), input.details)
+        })
+        .await
     }
 
     /// List active child plan overviews, or pass a full child branch to read its Markdown too.
@@ -162,7 +177,7 @@ impl Server {
     }
 
     /// Save a new local plan revision. Use in Plan mode without switching to Build.
-    /// Copy remote, branch and revision from plan_read. Supply only the fields to change.
+    /// Copy remote, branch, name if present and revision from plan_read. Supply only the fields to change.
     /// This keeps previous revisions and leaves project files and Git untouched.
     #[tool(annotations(
         read_only_hint = false,
