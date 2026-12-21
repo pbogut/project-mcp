@@ -28,7 +28,7 @@ produce separate plans.
 
 ## Plan mode
 
-Use both tools in Plan mode. Saving a plan leaves project files and Git
+Use these tools in Plan mode. Saving a plan leaves project files and Git
 untouched. It requires no switch to Build and grants no approval to implement.
 The host still controls tool permissions.
 
@@ -54,6 +54,22 @@ The host still controls tool permissions.
 Processes using the same local SQLite file share plans. The file lives at
 `$XDG_STATE_HOME/plan-mcp/plans.db`, defaulting to
 `~/.local/state/plan-mcp/plans.db`.
+
+## Related branches
+
+Use `--` once to name a child branch. For example, `feature/checkout--tax`
+and `feature/checkout--receipt` are children of `feature/checkout`. Each has
+its own editable plan. The worktree folder name can be anything.
+
+- In a child, call `plan_parent` for the current parent overview. Use
+  `{"details": true}` for the full plan. The child can do this before it has
+  a plan of its own.
+- In the parent, call `plan_children` for active child overviews. Pass
+  `{"branch": "feature/checkout--tax"}` to include that child's Markdown.
+
+Both lookups are read-only and use the same `origin` URL. They leave the
+other branch's archive checks alone. `plan_update` accepts only the current
+checkout's identity.
 
 ## Archive missing worktrees
 

@@ -35,6 +35,23 @@ fn command(state: &Path) -> Command {
     command
 }
 
+fn commit(path: &Path, message: &str) {
+    git(
+        path,
+        &[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.test",
+            "commit",
+            "--no-gpg-sign",
+            "--allow-empty",
+            "-qm",
+            message,
+        ],
+    );
+}
+
 struct Client {
     process: Child,
     output: BufReader<ChildStdout>,
@@ -80,9 +97,20 @@ impl Client {
     }
 
     fn read(&mut self) -> Value {
-        let result = self.call("plan_read", json!({}));
+        self.content("plan_read", json!({}))
+    }
+
+    fn content(&mut self, name: &str, args: Value) -> Value {
+        let result = self.call(name, args);
         assert_eq!(result["isError"], false, "{result}");
         result["structuredContent"].clone()
+    }
+
+    fn save(&mut self, overview: &str, details: &str) -> Value {
+        let mut plan = self.read();
+        plan["overview"] = json!(overview);
+        plan["details"] = json!(details);
+        self.content("plan_update", plan)
     }
 }
 
@@ -187,6 +215,102 @@ fn archive(state: &Path, dry_run: bool) -> String {
         String::from_utf8_lossy(&result.stderr)
     );
     String::from_utf8(result.stdout).unwrap()
+}
+
+#[test]
+fn linked_worktrees_read_live_plans_without_copying_or_changing_ownership() {
+    let tmp = tempfile::tempdir().unwrap();
+    let state = tmp.path();
+    let dir = repo(state, "shop");
+    commit(&dir, "Initial");
+    let child = "feature/checkout--tax";
+    git(&dir, &["worktree", "add", "-qb", child, "../tax"]);
+    let mut parent = Client::start(state, &dir);
+    let mut tax = Client::start(state, &state.join("tax"));
+    let missing = tax.content("plan_parent", json!({}));
+    assert_eq!(missing["parent"]["branch"], "feature/checkout");
+    assert_eq!(missing["parent"].get("overview"), Some(&Value::Null));
+    assert_eq!(
+        parent.content("plan_parent", json!({})),
+        json!({"parent": null})
+    );
+    let original = parent.save("Checkout", "Tax and receipts");
+    assert_eq!(tax.content("plan_parent", json!({}))["parent"], original);
+    assert!(tax.read()["overview"].is_null());
+    assert_eq!(tax.call("plan_update", original.clone())["isError"], true);
+    let child_plan = tax.save("Tax ready", "Tests passed");
+    assert_eq!(
+        parent.call("plan_update", child_plan.clone())["isError"],
+        true
+    );
+    assert_eq!(parent.read(), original);
+    assert_eq!(
+        parent.content("plan_children", json!({}))["children"],
+        json!([child_plan])
+    );
+    let full = parent.content("plan_children", json!({"branch": child}));
+    assert_eq!(full["children"][0]["details"], "Tests passed");
+    parent.save("Revised", "Discounts first");
+    assert_eq!(
+        tax.content("plan_parent", json!({"details":true}))["parent"]["details"],
+        "Discounts first"
+    );
+    assert_eq!(tax.read(), child_plan);
+
+    drop(tax);
+    git(&dir, &["worktree", "remove", "../tax"]);
+    assert!(archive(state, false).contains(child));
+    assert_eq!(
+        parent.content("plan_children", json!({}))["children"],
+        json!([])
+    );
+    assert_eq!(
+        parent.content("plan_children", json!({"branch":child}))["children"],
+        json!([])
+    );
+    assert_eq!(parent.read()["overview"], "Revised");
+}
+
+#[test]
+fn relationships_are_literal_one_level_and_local_to_the_remote() {
+    let tmp = tempfile::tempdir().unwrap();
+    let state = tmp.path();
+    let dir = repo(state, "shop");
+    let mut client = Client::start(state, &dir);
+    for branch in [
+        "ab_%--z",
+        "ab_%--a",
+        "ab_%--",
+        "ab_%--a--b",
+        "AB_%--c",
+        "ab_X--c",
+    ] {
+        git(&dir, &["switch", "-c", branch]);
+        client.save(branch, "notes");
+    }
+    git(&dir, &["switch", "-c", "ab_%"]);
+    let children = client.content("plan_children", json!({}));
+    let names: Vec<_> = children["children"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|plan| plan["branch"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["ab_%--a", "ab_%--z"]);
+    for branch in ["ab_%--a--b", "AB_%--c", "ab_X--c", "ab_%"] {
+        assert_eq!(
+            client.call("plan_children", json!({"branch":branch}))["isError"],
+            true
+        );
+    }
+    git(
+        &dir,
+        &["remote", "set-url", "origin", "git@example.test:other.git"],
+    );
+    assert_eq!(
+        client.content("plan_children", json!({}))["children"],
+        json!([])
+    );
 }
 
 #[test]

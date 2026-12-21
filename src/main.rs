@@ -18,7 +18,7 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 
 use checkout::Checkout;
-use store::Plan;
+use store::{Children, Parent, Plan};
 
 /// Run a local plan MCP server over stdio in the current Git worktree.
 #[derive(Parser)]
@@ -64,21 +64,30 @@ struct Read {
     details: bool,
 }
 
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct ReadChildren {
+    /// Full child branch from the list. Omit for short overviews of all direct children.
+    branch: Option<String>,
+}
+
 #[tool_handler(
     name = "plan-mcp",
     instructions = "Use plan_read when starting or resuming feature work, including after compaction. \
     In Plan mode, use plan_update to create and revise local planning notes. Stay in Plan mode for this. \
     Saving a plan never edits the checkout or authorizes implementation. Keep the overview current \
-    after decisions, completed steps and verification. Read details before replacing them."
+    after decisions, completed steps and verification. Read details before replacing them. \
+    On parent--suffix branches, use plan_parent for context and keep a separate plan for your assignment. \
+    In the parent, use plan_children to review progress. Related plans are read-only."
 )]
 impl ServerHandler for Server {}
 
 #[tool_router]
 impl Server {
-    async fn run(
+    async fn run<T: Send + 'static>(
         &self,
-        action: impl FnOnce(&mut Connection, &Checkout) -> Result<Plan> + Send + 'static,
-    ) -> Result<Json<Plan>, String> {
+        action: impl FnOnce(&mut Connection, &Checkout) -> Result<T> + Send + 'static,
+    ) -> Result<Json<T>, String> {
         let db = self.db.clone();
         tokio::task::spawn_blocking(move || {
             let checkout = Checkout::current()?;
@@ -102,6 +111,27 @@ impl Server {
     ))]
     async fn plan_read(&self, Parameters(input): Parameters<Read>) -> Result<Json<Plan>, String> {
         self.run(move |db, checkout| store::read(db, checkout, input.details))
+            .await
+    }
+
+    /// Read the parent of this parent--suffix branch. A null parent means no parent branch
+    /// can be inferred. A null overview means the parent has no active plan.
+    #[tool(annotations(read_only_hint = true, open_world_hint = false))]
+    async fn plan_parent(
+        &self,
+        Parameters(input): Parameters<Read>,
+    ) -> Result<Json<Parent>, String> {
+        self.run(move |db, checkout| store::parent(db, checkout, input.details))
+            .await
+    }
+
+    /// List active child plan overviews, or pass a full child branch to read its Markdown too.
+    #[tool(annotations(read_only_hint = true, open_world_hint = false))]
+    async fn plan_children(
+        &self,
+        Parameters(input): Parameters<ReadChildren>,
+    ) -> Result<Json<Children>, String> {
+        self.run(move |db, checkout| store::children(db, checkout, input.branch.as_deref()))
             .await
     }
 

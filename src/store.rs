@@ -59,6 +59,60 @@ fn latest(db: &Connection, remote: &str, branch: &str, with_details: bool) -> Re
     })
 }
 
+fn parent_of(branch: &str) -> Option<&str> {
+    let (parent, suffix) = branch.split_once("--")?;
+    (!parent.is_empty() && !suffix.is_empty() && !suffix.contains("--")).then_some(parent)
+}
+
+#[derive(Serialize, JsonSchema)]
+pub struct Parent {
+    pub parent: Option<Plan>,
+}
+
+pub fn parent(db: &Connection, checkout: &Checkout, details: bool) -> Result<Parent> {
+    let parent = parent_of(&checkout.branch)
+        .map(|branch| latest(db, &checkout.remote, branch, details))
+        .transpose()?;
+    Ok(Parent { parent })
+}
+
+#[derive(Serialize, JsonSchema)]
+pub struct Children {
+    pub children: Vec<Plan>,
+}
+
+pub fn children(
+    db: &mut Connection,
+    checkout: &Checkout,
+    branch: Option<&str>,
+) -> Result<Children> {
+    let tx = db.transaction()?;
+    let mut children = Vec::new();
+    if let Some(branch) = branch {
+        ensure!(
+            parent_of(branch) == Some(&checkout.branch),
+            "Expected a direct child branch"
+        );
+        let plan = latest(&tx, &checkout.remote, branch, true)?;
+        if plan.overview.is_some() {
+            children.push(plan);
+        }
+    } else {
+        // Only active plans have registered roots. Match branch names literally,
+        // including '%' and '_' which would be wildcards in SQL LIKE.
+        let mut query =
+            tx.prepare("SELECT DISTINCT branch FROM worktrees WHERE remote = ?1 ORDER BY branch")?;
+        let branches = query.query_map([&checkout.remote], |r| r.get::<_, String>(0))?;
+        for branch in branches {
+            let branch = branch?;
+            if parent_of(&branch) == Some(&checkout.branch) {
+                children.push(latest(&tx, &checkout.remote, &branch, false)?);
+            }
+        }
+    }
+    Ok(Children { children })
+}
+
 pub fn read(db: &mut Connection, checkout: &Checkout, details: bool) -> Result<Plan> {
     let tx = db.transaction()?;
     let known: bool = tx.query_row(
