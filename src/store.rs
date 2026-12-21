@@ -43,47 +43,46 @@ pub fn open(path: &Path) -> Result<Connection> {
     db.execute_batch("PRAGMA journal_mode = WAL;")?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let version: i64 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
-    ensure!(version <= 1, "This database needs a newer plan-mcp");
+    ensure!(version <= 2, "This database needs a newer plan-mcp");
     if version == 0 {
-        let legacy = tx.table_exists(None, "revisions")?;
-        if legacy {
-            tx.execute_batch(
-                "ALTER TABLE revisions RENAME TO old_revisions;
-                 ALTER TABLE worktrees RENAME TO old_worktrees;",
-            )?;
-        }
-        // Change the column name too: a running pre-upgrade server must fail its
-        // old unscoped queries rather than return or archive another plan.
         tx.execute_batch(
-            "CREATE TABLE revisions (
+            "CREATE TABLE plan_revisions (
              remote_url TEXT NOT NULL, branch TEXT NOT NULL, name TEXT NOT NULL,
              revision INTEGER NOT NULL,
              overview TEXT, details TEXT, archived_at INTEGER,
              PRIMARY KEY (remote_url, branch, name, revision),
              CHECK ((overview IS NULL) = (archived_at IS NOT NULL))
          );
-         CREATE TABLE worktrees (
+         CREATE TABLE plan_worktrees (
              remote_url TEXT NOT NULL, branch TEXT NOT NULL, name TEXT NOT NULL, root TEXT NOT NULL,
              PRIMARY KEY (remote_url, branch, name, root)
          );",
         )?;
-        if legacy {
+        if tx.table_exists(None, "revisions")? {
             tx.execute_batch(
-                "INSERT INTO revisions
-                 SELECT remote, branch, 'default', revision, overview, details, archived_at FROM old_revisions;
-                 INSERT INTO worktrees SELECT remote, branch, 'default', root FROM old_worktrees;
-                 DROP TABLE old_revisions;
-                 DROP TABLE old_worktrees;",
+                "INSERT INTO plan_revisions
+                 SELECT remote, branch, 'default', revision, overview, details, archived_at FROM revisions;
+                 INSERT INTO plan_worktrees SELECT remote, branch, 'default', root FROM worktrees;
+                 DROP TABLE revisions;
+                 DROP TABLE worktrees;",
             )?;
         }
-        tx.pragma_update(None, "user_version", 1)?;
+    } else if version == 1 {
+        tx.execute_batch(
+            "ALTER TABLE revisions RENAME TO plan_revisions;
+             ALTER TABLE worktrees RENAME TO plan_worktrees;",
+        )?;
     }
-    tx.execute_batch(
-        "CREATE TABLE IF NOT EXISTS selections (
-             remote_url TEXT NOT NULL, branch TEXT NOT NULL, session TEXT NOT NULL, name TEXT NOT NULL,
-             PRIMARY KEY (remote_url, branch, session)
-         );",
-    )?;
+    if version < 2 {
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS selections (
+                 remote_url TEXT NOT NULL, branch TEXT NOT NULL, session TEXT NOT NULL, name TEXT NOT NULL,
+                 PRIMARY KEY (remote_url, branch, session)
+             );",
+        )?;
+        tx.execute_batch(include_str!("legacy.sql"))?;
+        tx.pragma_update(None, "user_version", 2)?;
+    }
     tx.commit()?;
     Ok(db)
 }
@@ -97,7 +96,7 @@ fn latest(
 ) -> Result<Plan> {
     let (revision, overview, details) = db
         .query_row(
-            "SELECT revision, overview, CASE WHEN ?4 THEN details END FROM revisions
+            "SELECT revision, overview, CASE WHEN ?4 THEN details END FROM plan_revisions
              WHERE remote_url = ?1 AND branch = ?2 AND name = ?3 ORDER BY revision DESC LIMIT 1",
             params![remote, branch, name.unwrap_or(DEFAULT), with_details],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
@@ -155,7 +154,7 @@ pub struct Plans {
 pub fn list(db: &Connection, checkout: &Checkout, branch: &str, details: bool) -> Result<Plans> {
     let requires_name = checkout.requires_name(branch);
     let mut query = db.prepare(
-        "SELECT DISTINCT name FROM worktrees WHERE remote_url = ?1 AND branch = ?2 ORDER BY name",
+        "SELECT DISTINCT name FROM plan_worktrees WHERE remote_url = ?1 AND branch = ?2 ORDER BY name",
     )?;
     let mut plans = Vec::new();
     for row in query.query_map([&checkout.remote, branch], |r| r.get::<_, String>(0))? {
@@ -233,7 +232,7 @@ pub fn children(
         // Only active plans have registered roots. Match branch names literally,
         // including '%' and '_' which would be wildcards in SQL LIKE.
         let mut query = tx.prepare(
-            "SELECT DISTINCT branch FROM worktrees WHERE remote_url = ?1 ORDER BY branch",
+            "SELECT DISTINCT branch FROM plan_worktrees WHERE remote_url = ?1 ORDER BY branch",
         )?;
         let branches = query.query_map([&checkout.remote], |r| r.get::<_, String>(0))?;
         for branch in branches {
@@ -254,7 +253,7 @@ fn selected(db: &Connection, checkout: &Checkout, session: Option<&str>) -> Resu
     Ok(db
         .query_row(
             "SELECT name FROM selections WHERE remote_url=?1 AND branch=?2 AND session=?3
-             AND (?4 OR name IN (SELECT name FROM worktrees WHERE remote_url=?1 AND branch=?2))",
+             AND (?4 OR name IN (SELECT name FROM plan_worktrees WHERE remote_url=?1 AND branch=?2))",
             params![
                 checkout.remote,
                 checkout.branch,
@@ -314,7 +313,7 @@ pub fn read(
     let name = name.or(selection);
     check_name(&tx, checkout, &checkout.branch, name)?;
     let known: bool = tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM worktrees WHERE remote_url=?1 AND branch=?2 AND name=?3 AND root=?4)",
+        "SELECT EXISTS(SELECT 1 FROM plan_worktrees WHERE remote_url=?1 AND branch=?2 AND name=?3 AND root=?4)",
         params![checkout.remote, checkout.branch, name.unwrap_or(DEFAULT), checkout.root],
         |r| r.get(0),
     )?;
@@ -392,7 +391,7 @@ pub fn update(
     plan.details = changes.details.or(plan.details);
     plan.revision += 1;
     tx.execute(
-        "INSERT INTO revisions (remote_url, branch, name, revision, overview, details) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        "INSERT INTO plan_revisions (remote_url, branch, name, revision, overview, details) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
         params![plan.remote, plan.branch, name.unwrap_or(DEFAULT), plan.revision, plan.overview, plan.details],
     )?;
     remember_root(&tx, checkout, name)?;
@@ -406,7 +405,7 @@ pub fn update(
 
 fn remember_root(db: &Connection, checkout: &Checkout, name: Option<&str>) -> Result<()> {
     db.execute(
-        "INSERT OR IGNORE INTO worktrees (remote_url, branch, name, root) VALUES (?1, ?2, ?3, ?4)",
+        "INSERT OR IGNORE INTO plan_worktrees (remote_url, branch, name, root) VALUES (?1, ?2, ?3, ?4)",
         params![
             checkout.remote,
             checkout.branch,
@@ -447,13 +446,13 @@ pub fn archive(
 fn archive_active(db: &Connection, key: [&str; 3]) -> Result<()> {
     // An empty revision hides the old contents and invalidates outstanding edits.
     db.execute(
-        "INSERT INTO revisions (remote_url, branch, name, revision, archived_at)
-         SELECT remote_url, branch, name, revision + 1, unixepoch() FROM revisions
+        "INSERT INTO plan_revisions (remote_url, branch, name, revision, archived_at)
+         SELECT remote_url, branch, name, revision + 1, unixepoch() FROM plan_revisions
          WHERE remote_url=?1 AND branch=?2 AND name=?3 ORDER BY revision DESC LIMIT 1",
         key,
     )?;
     db.execute(
-        "DELETE FROM worktrees WHERE remote_url=?1 AND branch=?2 AND name=?3",
+        "DELETE FROM plan_worktrees WHERE remote_url=?1 AND branch=?2 AND name=?3",
         key,
     )?;
     db.execute(
@@ -465,7 +464,7 @@ fn archive_active(db: &Connection, key: [&str; 3]) -> Result<()> {
 
 pub fn archive_missing(db: &mut Connection, dry_run: bool) -> Result<()> {
     let keys = db
-        .prepare("SELECT DISTINCT remote_url, branch, name FROM worktrees")?
+        .prepare("SELECT DISTINCT remote_url, branch, name FROM plan_worktrees")?
         .query_map([], |r| {
             Ok((
                 r.get::<_, String>(0)?,
@@ -481,7 +480,9 @@ pub fn archive_missing(db: &mut Connection, dry_run: bool) -> Result<()> {
         // refuses the archive if another process changed the snapshot in the meantime.
         let tx = db.transaction()?;
         let roots = tx
-            .prepare("SELECT root FROM worktrees WHERE remote_url=?1 AND branch=?2 AND name=?3")?
+            .prepare(
+                "SELECT root FROM plan_worktrees WHERE remote_url=?1 AND branch=?2 AND name=?3",
+            )?
             .query_map(key, |r| r.get::<_, String>(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         if roots.is_empty() {
@@ -538,24 +539,6 @@ mod tests {
         )?;
         drop(open(&path)?);
         let db = open(&path)?;
-        // Old processes can't silently read mixed revisions or remove all plans' folders.
-        assert!(
-            legacy
-                .query_row(
-                    "SELECT overview FROM revisions WHERE remote=?1 AND branch=?2",
-                    ["repo", "master"],
-                    |r| r.get::<_, String>(0)
-                )
-                .is_err()
-        );
-        assert!(
-            legacy
-                .execute(
-                    "DELETE FROM worktrees WHERE remote=?1 AND branch=?2",
-                    ["repo", "master"]
-                )
-                .is_err()
-        );
         let plan = latest(&db, "repo", "master", Some(DEFAULT), true)?;
         assert_eq!(plan.revision, 2);
         assert_eq!(plan.details.as_deref(), Some("checks"));
@@ -563,17 +546,69 @@ mod tests {
         assert_eq!(archived.revision, 2);
         assert!(archived.overview.is_none());
         assert_eq!(
-            db.query_row("SELECT COUNT(*) FROM revisions", [], |r| r.get::<_, i64>(0))?,
+            db.query_row("SELECT COUNT(*) FROM plan_revisions", [], |r| r
+                .get::<_, i64>(0))?,
             4
         );
         assert_eq!(
             db.query_row(
-                "SELECT COUNT(*) FROM worktrees WHERE name='default'",
+                "SELECT COUNT(*) FROM plan_worktrees WHERE name='default'",
                 [],
                 |r| r.get::<_, i64>(0)
             )?,
             2
         );
+        // A running 0.1.0 server can operate only on the migrated branch plan.
+        db.execute_batch(
+            "INSERT INTO plan_revisions VALUES ('repo','master','editor',7,'editor',NULL,NULL);
+             INSERT INTO plan_worktrees VALUES ('repo','master','editor','/first');
+             INSERT INTO selections VALUES ('repo','master','a','default'), ('repo','master','b','editor');",
+        )?;
+        assert_eq!(
+            legacy.query_row(
+                "SELECT overview FROM revisions WHERE remote=?1 AND branch=?2 ORDER BY revision DESC LIMIT 1",
+                ["repo", "master"], |r| r.get::<_, String>(0)
+            )?, "ready"
+        );
+        legacy.execute_batch(
+            "INSERT INTO revisions (remote, branch, revision, overview) VALUES ('repo','master',3,'done');
+             INSERT OR IGNORE INTO worktrees VALUES ('repo','master','/third');",
+        )?;
+        assert_eq!(
+            latest(&db, "repo", "master", Some(DEFAULT), false)?.revision,
+            3
+        );
+        assert_eq!(
+            db.query_row(
+                "SELECT count(*) FROM plan_worktrees WHERE name='default'",
+                [],
+                |r| r.get::<_, i64>(0)
+            )?,
+            3
+        );
+        legacy.execute_batch(
+            "INSERT INTO revisions (remote, branch, revision, archived_at)
+             SELECT remote, branch, revision+1, unixepoch() FROM revisions
+             WHERE remote='repo' AND branch='master' ORDER BY revision DESC LIMIT 1;
+             DELETE FROM worktrees WHERE remote='repo' AND branch='master';",
+        )?;
+        let archived = latest(&db, "repo", "master", Some(DEFAULT), false)?;
+        assert_eq!(archived.revision, 4);
+        assert!(archived.overview.is_none());
+        assert_eq!(
+            latest(&db, "repo", "master", Some("editor"), false)?.revision,
+            7
+        );
+        for table in ["plan_worktrees", "selections"] {
+            assert_eq!(
+                db.query_row(
+                    &format!("SELECT group_concat(name) FROM {table}"),
+                    [],
+                    |r| r.get::<_, String>(0)
+                )?,
+                "editor"
+            );
+        }
         Ok(())
     }
 

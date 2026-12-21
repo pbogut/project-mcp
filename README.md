@@ -77,9 +77,9 @@ Processes using the same local SQLite file share plans. The file lives at
 `$XDG_STATE_HOME/plan-mcp/plans.db`, defaulting to
 `~/.local/state/plan-mcp/plans.db`.
 
-When upgrading from 0.1.0, reconnect `plan-mcp` in each running client.
-The first new process migrates the database in one transaction. Older
-processes will reject queries against the new schema until reconnected.
+The first 0.2.0 process migrates the database in one transaction. Running
+0.1.0 clients can still read and update the original branch plan, called
+`default` on shared branches. Reconnect `plan-mcp` to use named tasks.
 
 ## Related branches
 
