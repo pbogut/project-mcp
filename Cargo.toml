@@ -1,8 +1,8 @@
 [package]
-name = "plan-mcp"
-version = "0.2.0"
+name = "document-mcp"
+version = "0.3.0"
 edition = "2024"
-description = "Local, branch-specific plans for MCP clients"
+description = "Local plans and temporary task documents for MCP clients"
 
 [dependencies]
 anyhow = "1"

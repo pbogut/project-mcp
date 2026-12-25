@@ -1,0 +1,220 @@
+use anyhow::{Result, ensure};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+
+use super::{Checkout, DEFAULT};
+
+#[derive(Serialize, JsonSchema)]
+pub struct Summary {
+    pub key: String,
+    pub revision: i64,
+    pub overview: String,
+}
+
+#[derive(Serialize, JsonSchema)]
+pub struct Index {
+    pub remote: String,
+    pub branch: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    pub documents: Vec<Summary>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Read {
+    /// Document key within this task, e.g. implementation-report.
+    pub key: String,
+    /// Inspect a named task without changing the session selection.
+    pub name: Option<String>,
+    /// Read this exact saved revision. Omit for the latest.
+    pub revision: Option<i64>,
+    /// Include the full Markdown.
+    #[serde(default)]
+    pub details: bool,
+}
+
+#[derive(Serialize, JsonSchema)]
+pub struct Document {
+    pub remote: String,
+    pub branch: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    pub key: String,
+    pub revision: i64,
+    pub overview: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub details: Option<String>,
+}
+
+fn check_key(key: &str) -> Result<()> {
+    ensure!(
+        key != "plan"
+            && !key.is_empty()
+            && key == key.trim()
+            && key.chars().count() <= 128
+            && !key.chars().any(char::is_control),
+        "Use a nonempty key of at most 128 characters without control characters or surrounding whitespace. The key plan is reserved."
+    );
+    Ok(())
+}
+
+fn last_archive(db: &Connection, checkout: &Checkout, name: Option<&str>) -> Result<i64> {
+    Ok(db.query_row(
+        "SELECT coalesce(max(revision), 0) FROM document_revisions
+         WHERE remote_url=?1 AND branch=?2 AND name=?3 AND key=''",
+        [&checkout.remote, &checkout.branch, name.unwrap_or(DEFAULT)],
+        |r| r.get(0),
+    )?)
+}
+
+fn lookup(
+    db: &Connection,
+    checkout: &Checkout,
+    name: Option<&str>,
+    key: &str,
+    requested: Option<i64>,
+    details: bool,
+) -> Result<Document> {
+    let archived = last_archive(db, checkout, name)?;
+    let row = db
+        .query_row(
+            "SELECT revision, overview, CASE WHEN ?6 THEN details END FROM document_revisions
+             WHERE remote_url=?1 AND branch=?2 AND name=?3 AND key=?4
+               AND revision > ?7 AND (?5 IS NULL OR revision=?5)
+             ORDER BY revision DESC LIMIT 1",
+            params![
+                checkout.remote,
+                checkout.branch,
+                name.unwrap_or(DEFAULT),
+                key,
+                requested,
+                details,
+                archived
+            ],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    ensure!(
+        requested.is_none() || row.is_some(),
+        "No such document revision in this task"
+    );
+    let (revision, overview, details) = row.unwrap_or((archived, None, None));
+    Ok(Document {
+        remote: checkout.remote.clone(),
+        branch: checkout.branch.clone(),
+        name: name.map(str::to_owned),
+        key: key.to_owned(),
+        revision,
+        overview,
+        details,
+    })
+}
+
+pub fn read(
+    db: &mut Connection,
+    checkout: &Checkout,
+    session: Option<&str>,
+    input: Read,
+) -> Result<Document> {
+    check_key(&input.key)?;
+    super::with_task(db, checkout, session, input.name.as_deref(), |db, name| {
+        lookup(
+            db,
+            checkout,
+            name,
+            &input.key,
+            input.revision,
+            input.details,
+        )
+    })
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Update {
+    pub remote: String,
+    pub branch: String,
+    pub name: Option<String>,
+    pub key: String,
+    /// Copy the current document revision even when overview is null.
+    pub revision: i64,
+    /// Nonempty summary, up to 2,000 characters.
+    pub overview: String,
+    /// Complete replacement Markdown.
+    pub details: String,
+}
+
+pub fn update(
+    db: &mut Connection,
+    checkout: &Checkout,
+    session: Option<&str>,
+    input: Update,
+) -> Result<Document> {
+    check_key(&input.key)?;
+    super::check_overview(Some(&input.overview))?;
+    let name = input.name.as_deref();
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    super::check_write(&tx, checkout, session, &input.remote, &input.branch, name)?;
+    let mut doc = lookup(&tx, checkout, name, &input.key, None, false)?;
+    ensure!(
+        input.revision == doc.revision,
+        "Revision conflict. Call document_read and reconcile changes before retrying."
+    );
+    doc.revision += 1;
+    doc.overview = Some(input.overview);
+    tx.execute(
+        "INSERT INTO document_revisions (remote_url, branch, name, key, revision, overview, details)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        params![doc.remote, doc.branch, name.unwrap_or(DEFAULT), doc.key, doc.revision, doc.overview, input.details],
+    )?;
+    super::remember_task(&tx, checkout, session, name)?;
+    tx.commit()?;
+    Ok(doc)
+}
+
+pub(super) fn summaries(
+    db: &Connection,
+    checkout: &Checkout,
+    name: Option<&str>,
+) -> Result<Vec<Summary>> {
+    // With a single max(), SQLite takes overview from the row with that revision.
+    let mut query = db.prepare(
+        "SELECT key, max(revision), overview FROM document_revisions
+         WHERE remote_url=?1 AND branch=?2 AND name=?3 AND revision > ?4
+         GROUP BY key ORDER BY key",
+    )?;
+    let rows = query.query_map(
+        params![
+            checkout.remote,
+            checkout.branch,
+            name.unwrap_or(DEFAULT),
+            last_archive(db, checkout, name)?
+        ],
+        |r| {
+            Ok(Summary {
+                key: r.get(0)?,
+                revision: r.get(1)?,
+                overview: r.get(2)?,
+            })
+        },
+    )?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+pub fn list(
+    db: &mut Connection,
+    checkout: &Checkout,
+    session: Option<&str>,
+    name: Option<&str>,
+) -> Result<Index> {
+    super::with_task(db, checkout, session, name, |db, name| {
+        Ok(Index {
+            remote: checkout.remote.clone(),
+            branch: checkout.branch.clone(),
+            name: name.map(str::to_owned),
+            documents: summaries(db, checkout, name)?,
+        })
+    })
+}

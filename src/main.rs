@@ -18,9 +18,9 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use checkout::{Checkout, LocalGit};
-use store::{Archive, Parent, Plan, Plans};
+use store::{Archive, Parent, Plan, Plans, documents};
 
-/// Run a local plan MCP server over stdio in the current Git worktree.
+/// Store local plans and temporary task documents in the current Git context.
 #[derive(Parser)]
 #[command(version)]
 struct Cli {
@@ -41,10 +41,13 @@ enum Command {
         /// Include the full Markdown notes.
         #[arg(long)]
         details: bool,
+        /// Include the selected task's document index, without document bodies.
+        #[arg(long)]
+        documents: bool,
     },
-    /// Archive plans whose known worktree folders have all disappeared.
+    /// Archive tasks whose known worktree folders have all disappeared.
     ArchiveMissing {
-        /// List matching plans without archiving them.
+        /// List matching tasks without archiving them.
         #[arg(long)]
         dry_run: bool,
     },
@@ -56,12 +59,12 @@ fn database_path() -> Result<PathBuf> {
         .filter(|p| p.is_absolute())
         .or_else(|| env::home_dir().map(|p| p.join(".local/state")))
         .context("Set XDG_STATE_HOME or HOME to a local directory")?;
-    let dir = state.join("plan-mcp");
+    let dir = state.join("document-mcp");
     let mut builder = fs::DirBuilder::new();
     #[cfg(unix)]
     std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
     builder.recursive(true).create(&dir)?;
-    Ok(dir.join("plans.db"))
+    Ok(dir.join("documents.db"))
 }
 
 struct Server {
@@ -79,6 +82,13 @@ fn session_id(meta: &RequestMetaObject) -> Option<&str> {
 struct Select {
     /// Existing task name or a new descriptive name, such as waybar-clock.
     name: String,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct ListDocuments {
+    /// Inspect a named task without changing the session selection.
+    name: Option<String>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -112,11 +122,15 @@ struct Children {
 }
 
 #[tool_handler(
-    name = "plan-mcp",
+    name = "document-mcp",
     instructions = "Use plan_read when starting or resuming feature work, including after compaction. \
     On main, master or the default branch, use plan_list and plan_select if no plan is selected \
     or the task changes. Resume matching work or choose a new descriptive name from the assignment \
-    without asking the user. Copy the name into updates. Other branches use one unnamed plan. \
+    without asking the user. Copy the name into updates. Other branches use one unnamed task. \
+    Tasks can have temporary Markdown documents even without a plan. In Plan or Build, use \
+    document_list, document_read and document_update for these notes. Read full details before \
+    replacing a document. To present a saved version, read that exact revision with details. \
+    Saving or presenting a document grants no approval. \
     In Plan mode, use plan_update to create and revise local planning notes. Stay in Plan mode for this. \
     Saving a plan never edits the checkout or authorizes implementation. Keep the overview current \
     after decisions, completed steps and verification. Read details before replacing them. \
@@ -147,14 +161,14 @@ impl Server {
         .map_err(|e| e.to_string())
     }
 
-    /// List this branch's active plan overviews and whether a name is required.
+    /// List active tasks and whether a name is required. A null overview means documents only.
     #[tool(annotations(read_only_hint = true, open_world_hint = false))]
     async fn plan_list(&self) -> Result<Json<Plans>, String> {
         self.run(|db, checkout| store::list(db, checkout, &checkout.branch, false))
             .await
     }
 
-    /// Select a named plan for this session, or start a new one. Use plan_update to save it.
+    /// Select a named task for this session. A plan or document update saves a new task.
     /// Clients without session metadata must pass name on each read and update.
     #[tool(annotations(
         destructive_hint = false,
@@ -192,6 +206,57 @@ impl Server {
             )
         })
         .await
+    }
+
+    /// List this task's temporary document keys, revisions and overviews, excluding its plan.
+    /// Like plan_read, records this worktree for archive checks.
+    #[tool(annotations(
+        destructive_hint = false,
+        idempotent_hint = true,
+        open_world_hint = false
+    ))]
+    async fn document_list(
+        &self,
+        Parameters(input): Parameters<ListDocuments>,
+        meta: RequestMetaObject,
+    ) -> Result<Json<documents::Index>, String> {
+        self.run(move |db, checkout| {
+            documents::list(db, checkout, session_id(&meta), input.name.as_deref())
+        })
+        .await
+    }
+
+    /// Read a task document. Null overview means absent. For presentation request an exact
+    /// revision and details:true. Like plan_read, records this worktree for archive checks.
+    #[tool(annotations(
+        destructive_hint = false,
+        idempotent_hint = true,
+        open_world_hint = false
+    ))]
+    async fn document_read(
+        &self,
+        Parameters(input): Parameters<documents::Read>,
+        meta: RequestMetaObject,
+    ) -> Result<Json<documents::Document>, String> {
+        self.run(move |db, checkout| documents::read(db, checkout, session_id(&meta), input))
+            .await
+    }
+
+    /// Save a full local Markdown document in Plan or Build without presenting it.
+    /// Copy remote, branch, name if present, key and revision from document_read.
+    /// Leaves the plan, checkout and Git untouched. Returns the new revision and overview.
+    #[tool(annotations(
+        read_only_hint = false,
+        destructive_hint = false,
+        open_world_hint = false
+    ))]
+    async fn document_update(
+        &self,
+        Parameters(input): Parameters<documents::Update>,
+        meta: RequestMetaObject,
+    ) -> Result<Json<documents::Document>, String> {
+        self.run(move |db, checkout| documents::update(db, checkout, session_id(&meta), input))
+            .await
     }
 
     /// Read the parent of this parent--suffix branch. For named plans, omit name
@@ -245,8 +310,9 @@ impl Server {
             .await
     }
 
-    /// Archive a finished plan on the current branch. Copy remote, branch, name if present
-    /// and revision from plan_read. Keeps history and clears this plan's session selections.
+    /// Archive a task, its plan and all documents. Copy remote, branch, name if present
+    /// and revision from plan_read. Include document revisions from document_list if any.
+    /// Keeps history and clears this task's session selections.
     #[tool(annotations(
         read_only_hint = false,
         destructive_hint = true,
@@ -271,13 +337,15 @@ async fn main() -> Result<()> {
             session_id,
             name,
             details,
+            documents,
         }) => {
-            let plan = store::read(
+            let plan = store::snapshot(
                 &mut db,
                 &Checkout::current()?,
                 session_id.as_deref(),
                 name.as_deref(),
                 details,
+                documents,
             )?;
             println!("{}", serde_json::to_string(&plan)?);
             return Ok(());

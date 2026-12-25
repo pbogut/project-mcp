@@ -1,13 +1,15 @@
-# plan-mcp
+# document-mcp
 
-Keep plans across sessions and context compaction. Plans use the exact
+Keep plans and temporary Markdown documents across sessions and context
+compaction. Each task uses the exact
 `git remote get-url origin` output, full local branch name and, on default
-branches, a task name. Plans stay on this machine, outside the checkout.
+branches, a task name. Its plan and documents stay on this machine,
+outside the checkout. Each has its own revision history.
 
 ## Run
 
 With Rust and Git installed, run `cargo install --locked --path .` in this
-repository. Configure your MCP client to launch `plan-mcp` over stdio in the
+repository. Configure your MCP client to launch `document-mcp` over stdio in the
 worktree. For OpenCode V2, add this server to `opencode.jsonc`:
 
 ```json
@@ -15,7 +17,7 @@ worktree. For OpenCode V2, add this server to `opencode.jsonc`:
   "$schema": "https://opencode.ai/config.json",
   "mcp": {
     "servers": {
-      "plan": { "type": "local", "command": ["plan-mcp"] }
+      "document": { "type": "local", "command": ["document-mcp"] }
     }
   }
 }
@@ -32,10 +34,11 @@ On `main`, `master` and the branch pointed to by the local `origin/HEAD`,
 each task needs a name. Git doesn't contact the remote. When `origin/HEAD`
 is missing, only `main` and `master` require names.
 
-Use `plan_list` to see active plans on this branch. Call `plan_select` with
+Use `plan_list` to see active tasks on this branch. Call `plan_select` with
 `{"name": "waybar-clock"}` to resume that task or start a new one. The
 agent picks a descriptive name from its assignment. The first `plan_update`
-saves the plan. Each name has its own revisions. Existing plans from 0.1.0
+or `document_update` saves the task. An entry with `overview: null` in
+`plan_list` has documents only. Existing plans from 0.1.0
 on these branches appear as `default`.
 
 OpenCode passes `ai.opencode/sessionID` in request metadata. The server
@@ -45,22 +48,65 @@ An explicit `plan_read` with a different name only inspects that plan.
 Use `plan_select` to switch before editing it. Clients without a session ID
 must pass `name` on every read and update.
 
-Other branches have one plan. Omit the name. If the default branch changes,
-existing named plans on the former default remain accessible by name.
+Other branches have one unnamed task. Omit the name. If the default branch
+changes, existing named tasks on the former default remain accessible by name.
+
+## Temporary task documents
+
+Use the `document` server in Plan or Build to keep working notes such as an
+implementation report, even when there is no plan. The skill writing the
+document decides what goes in it. The server stores Markdown and a short
+overview. `plan_update` remains a Plan mode tool.
+
+1. `document_list` returns the selected task's document keys, revisions and
+   overviews. Pass `name` to inspect another task without switching.
+2. `document_read` with `{"key":"implementation-report","details":true}`
+   reads the full report. A null overview means the key is available.
+   Copy the returned revision even when the document is absent.
+3. `document_update` takes the identity from that read, a nonempty overview
+   of up to 2,000 characters and the **complete** replacement Markdown:
+
+   ```json
+   {
+     "remote": "git@example.org:shop.git",
+     "branch": "main",
+     "name": "shipping",
+     "key": "implementation-report",
+     "revision": 0,
+     "overview": "Tracking now uses the courier driver.",
+     "details": "## Issues found\nTracking called the client directly. Fixed and tested."
+   }
+   ```
+
+   The response includes the new revision and omits the body. If the task
+   or revision changed, reread and reconcile before saving. Keys are at most
+   128 characters, with no control characters or surrounding whitespace.
+   The key `plan` is reserved for the existing plan tools.
+
+Saving opens no viewer. When ready to present the report, request the
+exact revision with `document_read`, for example
+`{"name":"shipping","key":"implementation-report","revision":1,"details":true}`.
+Check the returned identity and show that Markdown in chat. An unavailable
+revision returns an error. Presentation grants no approval to implement or
+commit.
 
 ## Read a plan from the command line
 
-Run `plan-mcp read` in a worktree to print the same JSON as `plan_read`.
-On a default branch, use `plan-mcp read --name waybar-clock` or pass
+Run `document-mcp read` in a worktree to print the same JSON as `plan_read`.
+On a default branch, use `document-mcp read --name waybar-clock` or pass
 `--session-id <id>` to read that OpenCode session's selection. An explicit
 name takes precedence and leaves the selection unchanged. Add `--details`
-to include the Markdown notes.
+to include the plan's Markdown notes. `--documents` adds the document index
+for the same task, even when the plan overview is null.
 
 ## OpenCode integration
 
 The optional plugin restores the session's plan on the first model step
 after automatic compaction or `/compact`. It adds the branch, task name
-when present, revision and overview to history as a hidden message. The
+when present, revision and overview to history as a hidden message. With
+permission to run `document_document_list` without a prompt, the message also
+previews up to 12 documents, including their keys, revisions and short
+summaries. A task with just documents can resume this way. The
 agent compares the notes with the conversation and can use `plan_update`
 to record missing decisions or progress. The plugin never writes revisions.
 
@@ -81,24 +127,24 @@ clients. The preview disappears when the session has no active plan or
 loses read access. The panel distinguishes an empty plan from an
 unavailable one.
 
-Install the current binary as above. Keep the local MCP server named `plan`
+Install the current binary as above. Keep the local MCP server named `document`
 and add the plugin directory to `plugins` in the same `opencode.jsonc`:
 
 ```json
 {
   "$schema": "https://opencode.ai/config.json",
-  "plugins": ["/absolute/path/to/plan-mcp/opencode"]
+  "plugins": ["/absolute/path/to/document-mcp/opencode"]
 }
 ```
 
-The plugin runs `plan-mcp read --session-id <id>` in the session directory
-only when `plan_plan_read` is allowed without a prompt. Explicit tool calls
-still follow the usual permission rules. Keep `plan-mcp` on the OpenCode
+The plugin runs `document-mcp read --session-id <id>` in the session directory
+only when `document_plan_read` is allowed without a prompt. Explicit tool calls
+still follow the usual permission rules. Keep `document-mcp` on the OpenCode
 server's `PATH` and use the same `XDG_STATE_HOME` for both. With no active
-plan, no selection on a default branch, a disabled server or a failed read,
+task, no selection on a default branch, a disabled server or a failed read,
 the session continues without the extra message.
 
-To try the plugin before installing it, configure the `plan` server as
+To try the plugin before installing it, configure the `document` server as
 shown under [Run](#run), then run these commands from this repository:
 
 ```sh
@@ -110,7 +156,7 @@ PATH="$PWD/target/debug:$PATH" \
 
 This starts a private OpenCode server using the local binary and your usual
 plan database. Open a session and compare `/plan` with the output of
-`target/debug/plan-mcp read --details`. On a default branch, select a task
+`target/debug/document-mcp read --details`. On a default branch, select a task
 first and add `--name <task>` to the command. To check recovery, run
 `/compact` with a saved plan, then ask for the restored revision without
 calling any tools.
@@ -144,13 +190,26 @@ The host still controls tool permissions.
    and preserves omitted fields. Read the details before replacing them.
    If another client saved first, reread the plan and reconcile the edits.
 
-Processes using the same local SQLite file share plans. The file lives at
-`$XDG_STATE_HOME/plan-mcp/plans.db`, defaulting to
-`~/.local/state/plan-mcp/plans.db`.
+## Upgrading from plan-mcp
 
-The first 0.2.0 process migrates the database in one transaction. Running
-0.1.0 clients can still read and update the original branch plan, called
-`default` on shared branches. Reconnect `plan-mcp` to use named tasks.
+The new database is `$XDG_STATE_HOME/document-mcp/documents.db`, defaulting
+to `~/.local/state/document-mcp/documents.db`. To keep existing tasks, stop
+old clients and copy their database before the first run. SQLite's backup
+command includes committed changes still in the write-ahead log.
+
+```sh
+state="${XDG_STATE_HOME:-$HOME/.local/state}"
+mkdir -m 700 -p "$state/document-mcp"
+if [ ! -e "$state/document-mcp/documents.db" ]; then
+  sqlite3 -readonly "$state/plan-mcp/plans.db" ".backup '$state/document-mcp/documents.db'"
+fi
+```
+
+Replace the executable with `document-mcp` and change the OpenCode server
+name to `document`. Update any explicit permission rules to use the new
+prefix, for example `document_plan_read`. Reconnect existing clients.
+The first 0.3.0 process upgrades the copy in one transaction. The old and new
+databases are independent after the copy.
 
 ## Related branches
 
@@ -182,25 +241,29 @@ the child notes and update the parent checklist.
 ## Archive a finished task
 
 For a checkout you keep, call `plan_archive` with `remote`, `branch`,
-`revision` and `name` if present from `plan_read`. The same checks as
-`plan_update` protect against stale edits and archiving the wrong task.
-Archiving removes the plan from `plan_list` and clears its selection in
-every session. Other plans on that branch stay active.
+`revision` and `name` if present from `plan_read`, even for a task with no
+plan. If `document_list` returns entries, also pass a map of every key to
+its current revision, for example `"documents":{"implementation-report":2}`.
+A stale revision or missing key stops the archive. Archiving removes the
+task from `plan_list` and clears its selection in every session. Other
+tasks on that branch stay active.
 
 ### Archive missing worktrees
 
 Run these commands from any directory:
 
 ```sh
-plan-mcp archive-missing --dry-run
-plan-mcp archive-missing
+document-mcp archive-missing --dry-run
+document-mcp archive-missing
 ```
 
-The command checks worktree roots seen when reading or saving an active plan.
-It archives a plan when all those folders are gone. An existing folder keeps
-the plan active even if you switched branches or removed `.git`. A filesystem
+The command checks worktree roots seen when reading or saving an active task.
+It archives a task when all those folders are gone. An existing folder keeps
+the task active even if you switched branches or removed `.git`. A filesystem
 error skips the plan and sets a nonzero exit status. If you moved a checkout,
 read the plan there first so the server knows its new location.
 
 Both archive methods preserve history in SQLite. Reusing the branch or task
-name starts with a blank plan and continues the revision count.
+name starts with an empty task. Each archive advances the starting revision
+for every document, including keys that have never been saved. This prevents
+delayed first writes and exact reads from crossing task boundaries.

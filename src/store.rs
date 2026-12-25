@@ -1,4 +1,4 @@
-use std::{io::ErrorKind, path::Path, time::Duration};
+use std::{collections::BTreeMap, io::ErrorKind, path::Path, time::Duration};
 
 use anyhow::{Result, ensure};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
@@ -6,6 +6,8 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::checkout::Checkout;
+
+pub mod documents;
 
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -32,6 +34,9 @@ pub struct Archive {
     pub branch: String,
     pub name: Option<String>,
     pub revision: i64,
+    /// If this task has documents, map each key to its revision from document_list.
+    #[serde(default)]
+    pub documents: BTreeMap<String, i64>,
 }
 
 // Existing branch plans keep their history under this name after the upgrade.
@@ -43,7 +48,7 @@ pub fn open(path: &Path) -> Result<Connection> {
     db.execute_batch("PRAGMA journal_mode = WAL;")?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let version: i64 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
-    ensure!(version <= 2, "This database needs a newer plan-mcp");
+    ensure!(version <= 3, "This database needs a newer document-mcp");
     if version == 0 {
         tx.execute_batch(
             "CREATE TABLE plan_revisions (
@@ -81,7 +86,10 @@ pub fn open(path: &Path) -> Result<Connection> {
              );",
         )?;
         tx.execute_batch(include_str!("legacy.sql"))?;
-        tx.pragma_update(None, "user_version", 2)?;
+    }
+    if version < 3 {
+        tx.execute_batch(include_str!("documents.sql"))?;
+        tx.pragma_update(None, "user_version", 3)?;
     }
     tx.commit()?;
     Ok(db)
@@ -113,6 +121,14 @@ fn latest(
     })
 }
 
+fn active(db: &Connection, remote: &str, branch: &str, name: Option<&str>) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM plan_worktrees WHERE remote_url=?1 AND branch=?2 AND name=?3)",
+        [remote, branch, name.unwrap_or(DEFAULT)],
+        |r| r.get(0),
+    )?)
+}
+
 fn check_name(
     db: &Connection,
     checkout: &Checkout,
@@ -133,10 +149,7 @@ fn check_name(
     if !checkout.requires_name(branch) {
         // A former default branch can still have open, explicitly named tasks.
         ensure!(
-            name == DEFAULT
-                || latest(db, &checkout.remote, branch, Some(name), false)?
-                    .overview
-                    .is_some(),
+            name == DEFAULT || active(db, &checkout.remote, branch, Some(name))?,
             "This branch uses a single plan. Omit name."
         );
     }
@@ -229,7 +242,7 @@ pub fn children(
         );
         children = list(&tx, checkout, branch, true)?.plans;
     } else {
-        // Only active plans have registered roots. Match branch names literally,
+        // Only active tasks have registered roots. Match branch names literally,
         // including '%' and '_' which would be wildcards in SQL LIKE.
         let mut query = tx.prepare(
             "SELECT DISTINCT branch FROM plan_worktrees WHERE remote_url = ?1 ORDER BY branch",
@@ -242,6 +255,7 @@ pub fn children(
             }
         }
     }
+    children.retain(|plan| plan.overview.is_some());
     Ok(children)
 }
 
@@ -291,7 +305,7 @@ pub fn select(
     if let Some(session) = session {
         remember_selection(&tx, checkout, session, name)?;
     }
-    if plan.overview.is_some() {
+    if active(&tx, &checkout.remote, &checkout.branch, Some(name))? {
         remember_root(&tx, checkout, Some(name))?;
     }
     tx.commit()?;
@@ -305,6 +319,43 @@ pub fn read(
     name: Option<&str>,
     details: bool,
 ) -> Result<Plan> {
+    Ok(snapshot(db, checkout, session, name, details, false)?.plan)
+}
+
+#[derive(Serialize)]
+pub struct Snapshot {
+    #[serde(flatten)]
+    plan: Plan,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    documents: Option<Vec<documents::Summary>>,
+}
+
+// Resolve the session once so compaction never joins different tasks' notes.
+pub fn snapshot(
+    db: &mut Connection,
+    checkout: &Checkout,
+    session: Option<&str>,
+    name: Option<&str>,
+    details: bool,
+    documents: bool,
+) -> Result<Snapshot> {
+    with_task(db, checkout, session, name, |db, name| {
+        Ok(Snapshot {
+            plan: latest(db, &checkout.remote, &checkout.branch, name, details)?,
+            documents: documents
+                .then(|| documents::summaries(db, checkout, name))
+                .transpose()?,
+        })
+    })
+}
+
+fn with_task<T>(
+    db: &mut Connection,
+    checkout: &Checkout,
+    session: Option<&str>,
+    name: Option<&str>,
+    read: impl FnOnce(&Connection, Option<&str>) -> Result<T>,
+) -> Result<T> {
     let tx = db.transaction()?;
     let selection = selected(&tx, checkout, session)?;
     let selection = selection
@@ -318,18 +369,40 @@ pub fn read(
         |r| r.get(0),
     )?;
     if known {
-        return latest(&tx, &checkout.remote, &checkout.branch, name, details);
+        return read(&tx, name);
     }
     drop(tx);
 
     // Only the first read in a new checkout needs to register the folder.
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let plan = latest(&tx, &checkout.remote, &checkout.branch, name, details)?;
-    if plan.overview.is_some() {
+    let result = read(&tx, name)?;
+    if active(&tx, &checkout.remote, &checkout.branch, name)? {
         remember_root(&tx, checkout, name)?;
     }
     tx.commit()?;
-    Ok(plan)
+    Ok(result)
+}
+
+fn check_write(
+    db: &Connection,
+    checkout: &Checkout,
+    session: Option<&str>,
+    remote: &str,
+    branch: &str,
+    name: Option<&str>,
+) -> Result<()> {
+    ensure!(
+        remote == checkout.remote && branch == checkout.branch,
+        "Checkout changed. Reread the task in the current worktree."
+    );
+    check_name(db, checkout, branch, name)?;
+    if let Some(current) = selected(db, checkout, session)? {
+        ensure!(
+            name.unwrap_or(DEFAULT) == current,
+            "This session selected a different task. Switch with plan_select."
+        );
+    }
+    Ok(())
 }
 
 fn load_for_write(
@@ -341,23 +414,21 @@ fn load_for_write(
     name: Option<&str>,
     revision: i64,
 ) -> Result<Plan> {
-    ensure!(
-        remote == checkout.remote && branch == checkout.branch,
-        "Checkout changed. Call plan_read in the current worktree."
-    );
-    check_name(db, checkout, branch, name)?;
-    if let Some(current) = selected(db, checkout, session)? {
-        ensure!(
-            name.unwrap_or(DEFAULT) == current,
-            "This session selected a different plan. Call plan_read or switch with plan_select."
-        );
-    }
+    check_write(db, checkout, session, remote, branch, name)?;
     let plan = latest(db, remote, branch, name, true)?;
     ensure!(
         plan.revision == revision,
         "Revision conflict. Call plan_read and reconcile changes before retrying."
     );
     Ok(plan)
+}
+
+fn check_overview(overview: Option<&str>) -> Result<()> {
+    ensure!(
+        overview.is_some_and(|s| !s.trim().is_empty() && s.chars().count() <= 2000),
+        "Provide a nonempty overview of at most 2000 characters"
+    );
+    Ok(())
 }
 
 pub fn update(
@@ -382,25 +453,30 @@ pub fn update(
         changes.revision,
     )?;
     plan.overview = changes.overview.or(plan.overview);
-    ensure!(
-        plan.overview
-            .as_ref()
-            .is_some_and(|s| !s.trim().is_empty() && s.chars().count() <= 2000),
-        "Provide a nonempty overview of at most 2000 characters"
-    );
+    check_overview(plan.overview.as_deref())?;
     plan.details = changes.details.or(plan.details);
     plan.revision += 1;
     tx.execute(
         "INSERT INTO plan_revisions (remote_url, branch, name, revision, overview, details) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
         params![plan.remote, plan.branch, name.unwrap_or(DEFAULT), plan.revision, plan.overview, plan.details],
     )?;
-    remember_root(&tx, checkout, name)?;
-    if let (Some(session), Some(name)) = (session, name) {
-        remember_selection(&tx, checkout, session, name)?;
-    }
+    remember_task(&tx, checkout, session, name)?;
     tx.commit()?;
     plan.details = None;
     Ok(plan)
+}
+
+fn remember_task(
+    db: &Connection,
+    checkout: &Checkout,
+    session: Option<&str>,
+    name: Option<&str>,
+) -> Result<()> {
+    remember_root(db, checkout, name)?;
+    if let (Some(session), Some(name)) = (session, name) {
+        remember_selection(db, checkout, session, name)?;
+    }
+    Ok(())
 }
 
 fn remember_root(db: &Connection, checkout: &Checkout, name: Option<&str>) -> Result<()> {
@@ -434,8 +510,16 @@ pub fn archive(
         target.revision,
     )?;
     ensure!(
-        plan.overview.is_some(),
-        "There is no active plan to archive"
+        active(&tx, &plan.remote, &plan.branch, name)?,
+        "There is no active task to archive"
+    );
+    let documents = documents::summaries(&tx, checkout, name)?;
+    ensure!(
+        target.documents.len() == documents.len()
+            && documents
+                .iter()
+                .all(|d| target.documents.get(&d.key) == Some(&d.revision)),
+        "Document conflict. Call document_list and include each key and revision in documents."
     );
     archive_active(&tx, [&plan.remote, &plan.branch, name.unwrap_or(DEFAULT)])?;
     let archived = latest(&tx, &plan.remote, &plan.branch, name, false)?;
@@ -447,8 +531,8 @@ fn archive_active(db: &Connection, key: [&str; 3]) -> Result<()> {
     // An empty revision hides the old contents and invalidates outstanding edits.
     db.execute(
         "INSERT INTO plan_revisions (remote_url, branch, name, revision, archived_at)
-         SELECT remote_url, branch, name, revision + 1, unixepoch() FROM plan_revisions
-         WHERE remote_url=?1 AND branch=?2 AND name=?3 ORDER BY revision DESC LIMIT 1",
+         SELECT ?1, ?2, ?3, coalesce(max(revision), 0) + 1, unixepoch() FROM plan_revisions
+         WHERE remote_url=?1 AND branch=?2 AND name=?3",
         key,
     )?;
     db.execute(

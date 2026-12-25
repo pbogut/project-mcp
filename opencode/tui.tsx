@@ -4,7 +4,7 @@ import { SyntaxStyle, type ScrollBoxRenderable } from "@opentui/core"
 import { createEffect, createMemo, createSignal, onCleanup, Show } from "solid-js"
 import { preview, watchPlan, type PlanState } from "./plan"
 
-const panelName = "plan-mcp.plan"
+const panelName = "document-mcp.plan"
 
 function usePlan(sessionID: () => string, details: boolean) {
   const ctx = usePlugin()
@@ -114,7 +114,7 @@ function PlanPanel(props: { panel: PanelInput }) {
 }
 
 export default Plugin.define({
-  id: "plan-mcp.tui",
+  id: "document-mcp.tui",
   setup(ctx) {
     ctx.keymap.layer(() => ({
       mode: "global",

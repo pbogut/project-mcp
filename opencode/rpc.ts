@@ -9,7 +9,7 @@ export type BranchPlan = {
 }
 
 export const PlanRpc = Rpc.define({
-  id: "plan-mcp",
+  id: "document-mcp",
   methods: {
     read: {
       input: {

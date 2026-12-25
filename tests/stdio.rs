@@ -30,7 +30,7 @@ fn repo(state: &Path, name: &str) -> PathBuf {
 }
 
 fn command(state: &Path) -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_plan-mcp"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_document-mcp"));
     command.env("XDG_STATE_HOME", state);
     command
 }
@@ -124,6 +124,17 @@ impl Client {
     fn select(&mut self, name: &str) -> Value {
         self.content("plan_select", json!({"name":name}))
     }
+
+    fn document(&mut self, key: &str) -> Value {
+        self.content("document_read", json!({"key":key, "details":true}))
+    }
+
+    fn save_document(&mut self, key: &str, overview: &str, details: &str) -> Value {
+        let mut doc = self.document(key);
+        doc["overview"] = json!(overview);
+        doc["details"] = json!(details);
+        self.content("document_update", doc)
+    }
 }
 
 impl Drop for Client {
@@ -131,6 +142,213 @@ impl Drop for Client {
         self.process.stdin.take();
         self.process.wait().unwrap();
     }
+}
+
+const REPORT: &str = "implementation-report";
+
+#[test]
+fn report_without_a_plan_survives_restart_and_presents_an_exact_revision() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = repo(tmp.path(), "shop");
+    git(&dir, &["switch", "-c", "master"]);
+    let mut a = Client::start(tmp.path(), &dir);
+    a.session = Some("ses_a");
+    assert_eq!(
+        a.call("document_read", json!({"key": REPORT}))["isError"],
+        true
+    );
+    let blank = a.select("shipping");
+    let initial = a.document(REPORT);
+    assert_eq!(initial["name"], "shipping");
+    assert_eq!(initial["overview"], Value::Null);
+    assert_eq!(initial["revision"], 0);
+    let open = "## Issues\n- Tracking bypassed the driver.";
+    let saved = a.save_document(REPORT, "One deviation", open);
+    assert_eq!(saved["revision"], 1);
+    assert!(saved.get("details").is_none());
+    assert_eq!(a.read(), blank);
+    assert_eq!(a.content("plan_list", json!({}))["plans"], json!([blank]));
+    drop(a);
+
+    let output = command(tmp.path())
+        .current_dir(&dir)
+        .args(["read", "--session-id", "ses_a", "--documents"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let restored: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(restored["name"], "shipping");
+    assert_eq!(restored["overview"], Value::Null);
+    assert_eq!(
+        restored["documents"],
+        json!([
+            {"key":REPORT, "revision":1, "overview":"One deviation"}
+        ])
+    );
+
+    let mut b = Client::start(tmp.path(), &dir);
+    b.session = Some("ses_a");
+    let mut stale = b.document(REPORT);
+    assert_eq!(stale["details"], open);
+    let closed = "## Issues\n- Tracking bypassed the driver. Fixed and tested.";
+    assert_eq!(b.save_document(REPORT, "Fixed", closed)["revision"], 2);
+    stale["details"] = json!("lost edit");
+    assert_eq!(b.call("document_update", stale)["isError"], true);
+    assert_eq!(b.document(REPORT)["details"], closed);
+    let pinned = b.content(
+        "document_read",
+        json!({"key":REPORT,"revision":1,"details":true}),
+    );
+    assert_eq!(pinned["details"], open);
+    assert_eq!(
+        b.call("document_read", json!({"key":REPORT,"revision":3}))["isError"],
+        true
+    );
+    assert_eq!(b.save_document("research", "API", "notes")["revision"], 1);
+    let index = b.content("document_list", json!({}));
+    assert_eq!(
+        index["documents"],
+        json!([
+            {"key":REPORT,"revision":2,"overview":"Fixed"},
+            {"key":"research","revision":1,"overview":"API"}
+        ])
+    );
+    assert_eq!(b.save("Ship", "Plan notes")["revision"], 1);
+    assert_eq!(b.content("document_list", json!({})), index);
+    b.select("receipts");
+    assert_eq!(
+        b.content("document_list", json!({"name":"shipping"})),
+        index
+    );
+    let inspected = b.content(
+        "document_read",
+        json!({"name":"shipping","key":REPORT,"details":true}),
+    );
+    assert_eq!(inspected["details"], closed);
+    assert_eq!(b.document(REPORT)["revision"], 0);
+    assert_eq!(b.call("document_update", inspected)["isError"], true);
+}
+
+#[test]
+fn archiving_rejects_stale_documents_and_starts_a_clean_task() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = repo(tmp.path(), "shop");
+    git(&dir, &["switch", "-c", "main"]);
+    let mut a = Client::start(tmp.path(), &dir);
+    a.session = Some("ses_a");
+    a.select("shipping");
+    a.save_document(REPORT, "First", "retired");
+    let mut target = a.read();
+    target.as_object_mut().unwrap().remove("overview");
+    assert_eq!(a.call("plan_archive", target.clone())["isError"], true);
+    target["documents"] = json!({REPORT:1});
+    a.save_document(REPORT, "Second", "updated");
+    assert_eq!(a.call("plan_archive", target.clone())["isError"], true);
+    let stale = a.document(REPORT);
+    a.save_document("research", "Finding", "also archived");
+    target["documents"] = json!({REPORT:2, "research":1});
+    a.content("plan_archive", target);
+    assert_eq!(a.call("document_list", json!({}))["isError"], true);
+    assert_eq!(a.content("plan_list", json!({}))["plans"], json!([]));
+    a.select("shipping");
+    let blank = a.document(REPORT);
+    assert_eq!(blank["overview"], Value::Null);
+    assert_eq!(blank["revision"], 3);
+    assert_eq!(a.call("document_update", stale)["isError"], true);
+    assert_eq!(
+        a.content("document_list", json!({}))["documents"],
+        json!([])
+    );
+    assert_eq!(a.save_document(REPORT, "New", "fresh")["revision"], 4);
+    for rev in [1, 2, 3] {
+        assert_eq!(
+            a.call("document_read", json!({"key":REPORT,"revision":rev}))["isError"],
+            true
+        );
+    }
+    assert!(a.document("research")["overview"].is_null());
+}
+
+#[test]
+fn delayed_first_save_cannot_cross_task_archives() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = repo(tmp.path(), "shop");
+    git(&dir, &["switch", "-c", "main"]);
+    let mut writer = Client::start(tmp.path(), &dir);
+    let mut owner = Client::start(tmp.path(), &dir);
+    writer.session = Some("ses_writer");
+    owner.session = Some("ses_owner");
+    writer.select("shipping");
+    owner.select("shipping");
+    owner.save("Initial plan", "");
+    for _ in 0..2 {
+        let mut delayed = writer.document(REPORT);
+        delayed["overview"] = json!("Old task");
+        delayed["details"] = json!("Stale report");
+        let mut target = owner.read();
+        target.as_object_mut().unwrap().remove("overview");
+        owner.content("plan_archive", target);
+        owner.select("shipping");
+        owner.save("Replacement plan", "");
+        writer.select("shipping");
+        let rejected = writer.call("document_update", delayed);
+        assert_eq!(rejected["isError"], true, "{rejected}");
+        assert!(writer.document(REPORT)["overview"].is_null());
+    }
+    writer.save_document(REPORT, "Fresh", "Current report");
+    assert_eq!(owner.document(REPORT)["details"], "Current report");
+}
+
+#[test]
+fn document_only_tasks_are_listed_but_are_not_child_plans() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = repo(tmp.path(), "shop");
+    let mut client = Client::start(tmp.path(), &dir);
+    let child = "feature/checkout--tax";
+    git(&dir, &["switch", "-c", child]);
+    client.save_document(REPORT, "Ready", "Tax review");
+    let tasks = client.content("plan_list", json!({}));
+    assert_eq!(tasks["plans"], json!([client.read()]));
+    git(&dir, &["switch", "-c", "feature/checkout"]);
+    for args in [json!({}), json!({"branch":child})] {
+        assert_eq!(client.content("plan_children", args)["children"], json!([]));
+    }
+}
+
+#[test]
+fn unnamed_documents_follow_worktrees_and_validate_writes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let state = tmp.path();
+    let first = repo(state, "shop");
+    let second = repo(state, "another");
+    let mut a = Client::start(state, &first);
+    for key in ["plan", "", " spaces", "bad\nkey"] {
+        assert_eq!(a.call("document_read", json!({"key":key}))["isError"], true);
+    }
+    assert!(
+        a.save_document(REPORT, "Ready", "body")
+            .get("name")
+            .is_none()
+    );
+    let mut invalid = a.document(REPORT);
+    invalid["overview"] = json!(" ");
+    assert_eq!(a.call("document_update", invalid)["isError"], true);
+    let mut wrong = a.document(REPORT);
+    wrong["remote"] = json!("other");
+    assert_eq!(a.call("document_update", wrong)["isError"], true);
+    let stale = a.document(REPORT);
+    git(&first, &["switch", "-c", "other"]);
+    assert_eq!(a.call("document_update", stale.clone())["isError"], true);
+    assert_eq!(a.document(REPORT)["revision"], 0);
+    drop(a);
+    assert_eq!(Client::start(state, &second).document(REPORT), stale);
+    std::fs::remove_dir_all(first).unwrap();
+    assert!(archive(state, false).is_empty());
+    std::fs::remove_dir_all(second).unwrap();
+    assert!(archive(state, false).contains("feature/checkout"));
+    let mut fresh = Client::start(state, &repo(state, "fresh"));
+    assert!(fresh.document(REPORT)["overview"].is_null());
+    assert_eq!(fresh.call("document_update", stale)["isError"], true);
 }
 
 #[test]

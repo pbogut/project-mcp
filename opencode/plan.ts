@@ -41,7 +41,7 @@ export function watchPlan(
       case "vcs.branch.updated":
       case "mcp.status.changed":
         if (event.location?.directory !== directory) return
-        if (event.type === "mcp.status.changed" && event.data.server !== "plan") return
+        if (event.type === "mcp.status.changed" && event.data.server !== "document") return
         break
       default:
         return
