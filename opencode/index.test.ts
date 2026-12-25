@@ -6,6 +6,7 @@ import type { Plugin } from "@opencode/plugin"
 import type { PermissionEvaluation } from "@opencode/plugin/promise/permission"
 import type { SessionStep } from "@opencode/plugin/promise/session"
 import plugin from "./index"
+import type { DocumentIndex, ReadDocumentInput } from "./rpc"
 
 const directory = mkdtempSync(join(tmpdir(), "plan test "))
 const path = process.env.PATH
@@ -19,6 +20,8 @@ case "$*" in
   "read --session-id ses_test") cat ./result.json ;;
   "read --session-id ses_test --documents") cat ./index.json ;;
   "read --session-id ses_test --details") cat ./details.json ;;
+  "documents --session-id ses_test") cat ./documents.json ;;
+  "documents --session-id ses_test --key=-notes --revision 2") cat ./document.json ;;
   *) exit 1 ;;
 esac
 `)
@@ -39,7 +42,11 @@ function writeCliResult(value: unknown, indexed: unknown = value) {
 async function setup(status = "connected") {
   let step!: (event: SessionStep) => Promise<void>
   let evaluate!: (event: PermissionEvaluation) => void
-  let read!: (input: { sessionID: string; details?: boolean }) => Promise<unknown>
+  let rpc!: {
+    read: (input: { sessionID: string; details?: boolean }) => Promise<unknown>
+    listDocuments: (input: { sessionID: string }) => Promise<{ index?: DocumentIndex }>
+    readDocument: (input: ReadDocumentInput) => Promise<{ details?: string }>
+  }
   let afterTool!: (event: { tool: string; status: string }) => Promise<void>
   const emit = mock(async () => {})
   const history: unknown[] = []
@@ -48,8 +55,8 @@ async function setup(status = "connected") {
   const ctx = {
     location: { directory },
     rpc: {
-      register: async (_rpc: unknown, handlers: { read: typeof read }) => {
-        read = handlers.read
+      register: async (_rpc: unknown, handlers: typeof rpc) => {
+        rpc = handlers
         return { events: { emit } }
       },
     },
@@ -83,8 +90,44 @@ async function setup(status = "connected") {
     history.push(...messages.map((m) => ({ ...m, type: "synthetic" })))
     return messages
   }
-  return { history, assertPermission, runStep, evaluate, read, afterTool, emit, location: ctx.location }
+  return { history, assertPermission, runStep, evaluate, ...rpc, afterTool, emit, location: ctx.location }
 }
+
+test("the viewer lists all summaries and reads only the selected task, key and revision", async () => {
+  const { listDocuments, readDocument, assertPermission, location } = await setup()
+  const input = { sessionID: "ses_test" }
+  const scope = { remote: "example", branch: "master", name: "shipping", archive_revision: 0 }
+  const entry = { key: "-notes", revision: 2, overview: "Verify ".repeat(35) }
+  const documents = [entry, ...Array.from({ length: 14 }, (_, i) => ({ ...entry, key: `note-${i}` }))]
+  writeFileSync(join(directory, "documents.json"), JSON.stringify({
+    ...scope, documents: documents.map((d) => ({ ...d, details: "hidden" })),
+  }))
+  const { index } = await listDocuments(input)
+  expect(index).toEqual({ task: expect.any(String), branch: "master", name: "shipping", documents })
+  expect(assertPermission.mock.calls.map(([p]) => p.action)).toEqual(["document_document_list"])
+  const selection = { ...input, task: index!.task, key: entry.key, revision: entry.revision }
+  const details = "## Findings\n- Fixed"
+  const save = (changes = {}) => writeFileSync(join(directory, "document.json"), JSON.stringify({
+    ...scope, ...entry, details, ...changes,
+  }))
+  save()
+  expect(await readDocument(selection)).toEqual({ details })
+  expect(assertPermission.mock.calls.at(-1)?.[0].action).toBe("document_document_read")
+  for (const change of [
+    { remote: "other" }, { branch: "main" }, { name: "tax" }, { archive_revision: 1 }, { key: "other" }, { revision: 3 },
+  ]) {
+    save(change)
+    expect(await readDocument(selection)).toEqual({})
+  }
+  save()
+  assertPermission.mockRejectedValueOnce(new Error("denied"))
+  expect(await readDocument(selection)).toEqual({})
+  assertPermission.mockRejectedValueOnce(new Error("denied"))
+  expect(await listDocuments(input)).toEqual({})
+  location.directory = "/other"
+  expect(await readDocument(selection)).toEqual({})
+  expect(await listDocuments(input)).toEqual({})
+})
 
 test("sidebar reads are scoped to this worktree and omit the remote and details", async () => {
   const { read, assertPermission, location } = await setup()
@@ -167,8 +210,10 @@ test("restore a report-only task once, without the body or a request to create a
   expect(message.text).not.toContain("plan_update")
   expect(await runStep()).toEqual([])
   expect(await read({ sessionID: "ses_test" })).toEqual({ plan: task })
-  await afterTool({ tool: "document_document_update", status: "completed" })
+  await afterTool({ tool: "document_document_update", status: "error" })
   expect(emit).not.toHaveBeenCalled()
+  await afterTool({ tool: "document_document_update", status: "completed" })
+  expect(emit).toHaveBeenCalledWith("documentsUpdated", {})
 })
 
 test("denied document listing preserves plan recovery without previewing documents", async () => {

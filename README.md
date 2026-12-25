@@ -90,7 +90,7 @@ Check the returned identity and show that Markdown in chat. An unavailable
 revision returns an error. Presentation grants no approval to implement or
 commit.
 
-## Read a plan from the command line
+## Read plans and documents from the command line
 
 Run `document-mcp read` in a worktree to print the same JSON as `plan_read`.
 On a default branch, use `document-mcp read --name waybar-clock` or pass
@@ -98,6 +98,17 @@ On a default branch, use `document-mcp read --name waybar-clock` or pass
 name takes precedence and leaves the selection unchanged. Add `--details`
 to include the plan's Markdown notes. `--documents` adds the document index
 for the same task, even when the plan overview is null.
+
+Use `document-mcp documents` to list only document summaries. Add `--key`
+to read one document with its full Markdown, and `--revision` to request
+an exact revision. The JSON includes `archive_revision` so viewers can
+detect a new task under a reused name. The same `--name` and `--session-id`
+options apply:
+
+```sh
+document-mcp documents --name shipping
+document-mcp documents --name shipping --key implementation-report --revision 2
+```
 
 ## OpenCode integration
 
@@ -115,9 +126,15 @@ plan** is highlighted, or click **Plan** in the sidebar. Both open the
 panel locally. If you dismiss the suggestions with `Esc` or a space first,
 `Enter` sends `/plan` to the model as a message.
 
-The panel shows the branch, revision, overview and full Markdown notes.
+Type `/documents` and select **Show task documents** to browse the current
+task, even when it has no plan. Type to filter by key or overview. Use the
+arrow keys and `Enter`, or click a document, to open the listed revision.
+`Esc` returns to the list and `q` closes the viewer. Browsing stays local
+and sends no message to the model.
+
+Both viewers show the branch, revision, overview and full Markdown notes.
 Scroll with the arrow keys or `j` and `k`. Press `f` to toggle full screen
-and `Esc` or `q` to close. Narrow terminals always use full screen.
+and `q` to close. Narrow terminals always use full screen.
 
 The sidebar shows the revision and a four-line preview. Both views show
 the selected task name when present. They refresh after `plan_select`,
@@ -125,21 +142,32 @@ the selected task name when present. They refresh after `plan_select`,
 or worktrees. While open, they check every 15 seconds for edits from other
 clients. The preview disappears when the session has no active plan or
 loses read access. The panel distinguishes an empty plan from an
-unavailable one.
+unavailable one. The document list and open document also refresh after
+`document_update` and check for external edits every 15 seconds.
 
 Install the current binary as above. Keep the local MCP server named `document`
-and add the plugin directory to `plugins` in the same `opencode.jsonc`:
+and add the plugin to `plugins` in the same `opencode.jsonc`:
 
 ```json
 {
   "$schema": "https://opencode.ai/config.json",
-  "plugins": ["/absolute/path/to/document-mcp/opencode"]
+  "plugins": ["github:pbogut/document-mcp#master::path:opencode"]
 }
 ```
 
-The plugin runs `document-mcp read --session-id <id>` in the session directory
-only when `document_plan_read` is allowed without a prompt. Explicit tool calls
-still follow the usual permission rules. Keep `document-mcp` on the OpenCode
+OpenCode tracks the `master` branch. To update both components from GitHub
+without a local checkout, run:
+
+```sh
+cargo install --locked --git https://github.com/pbogut/document-mcp.git
+opencode plugin update 'github:pbogut/document-mcp#master::path:opencode'
+```
+
+The plugin runs the CLI in the session directory. Automatic reads require
+permission without a prompt: `document_plan_read` for plans,
+`document_document_list` for summaries and `document_document_read` for
+the selected document. Explicit tool calls still follow the usual
+permission rules. Keep `document-mcp` on the OpenCode
 server's `PATH` and use the same `XDG_STATE_HOME` for both. With no active
 task, no selection on a default branch, a disabled server or a failed read,
 the session continues without the extra message.

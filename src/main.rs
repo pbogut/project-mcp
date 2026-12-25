@@ -45,6 +45,21 @@ enum Command {
         #[arg(long)]
         documents: bool,
     },
+    /// List task documents as JSON, or read one with its full Markdown.
+    Documents {
+        /// Use the task selected by this OpenCode session.
+        #[arg(long)]
+        session_id: Option<String>,
+        /// Inspect a named task without changing the session's selection.
+        #[arg(long)]
+        name: Option<String>,
+        /// Read this document instead of listing summaries.
+        #[arg(long)]
+        key: Option<String>,
+        /// Read this exact saved revision. Defaults to the latest.
+        #[arg(long, requires = "key")]
+        revision: Option<i64>,
+    },
     /// Archive tasks whose known worktree folders have all disappeared.
     ArchiveMissing {
         /// List matching tasks without archiving them.
@@ -221,7 +236,7 @@ impl Server {
         meta: RequestMetaObject,
     ) -> Result<Json<documents::Index>, String> {
         self.run(move |db, checkout| {
-            documents::list(db, checkout, session_id(&meta), input.name.as_deref())
+            Ok(documents::list(db, checkout, session_id(&meta), input.name.as_deref())?.data)
         })
         .await
     }
@@ -238,8 +253,10 @@ impl Server {
         Parameters(input): Parameters<documents::Read>,
         meta: RequestMetaObject,
     ) -> Result<Json<documents::Document>, String> {
-        self.run(move |db, checkout| documents::read(db, checkout, session_id(&meta), input))
-            .await
+        self.run(move |db, checkout| {
+            Ok(documents::read(db, checkout, session_id(&meta), input)?.data)
+        })
+        .await
     }
 
     /// Save a full local Markdown document in Plan or Build without presenting it.
@@ -348,6 +365,29 @@ async fn main() -> Result<()> {
                 documents,
             )?;
             println!("{}", serde_json::to_string(&plan)?);
+            return Ok(());
+        }
+        Some(Command::Documents {
+            session_id,
+            name,
+            key,
+            revision,
+        }) => {
+            let checkout = Checkout::current()?;
+            let session = session_id.as_deref();
+            if let Some(key) = key {
+                let input = documents::Read {
+                    key,
+                    name,
+                    revision,
+                    details: true,
+                };
+                let doc = documents::read(&mut db, &checkout, session, input)?;
+                println!("{}", serde_json::to_string(&doc)?);
+            } else {
+                let index = documents::list(&mut db, &checkout, session, name.as_deref())?;
+                println!("{}", serde_json::to_string(&index)?);
+            }
             return Ok(());
         }
         Some(Command::ArchiveMissing { dry_run }) => {

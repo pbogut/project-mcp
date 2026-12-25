@@ -5,6 +5,15 @@ use serde::{Deserialize, Serialize};
 
 use super::{Checkout, DEFAULT};
 
+// A viewer must distinguish a recreated task from a new edit to the old one.
+// Only the CLI needs this marker. Keep it out of MCP reads and update inputs.
+#[derive(Serialize)]
+pub struct View<T> {
+    pub archive_revision: i64,
+    #[serde(flatten)]
+    pub data: T,
+}
+
 #[derive(Serialize, JsonSchema)]
 pub struct Summary {
     pub key: String,
@@ -76,7 +85,7 @@ fn lookup(
     key: &str,
     requested: Option<i64>,
     details: bool,
-) -> Result<Document> {
+) -> Result<View<Document>> {
     let archived = last_archive(db, checkout, name)?;
     let row = db
         .query_row(
@@ -101,14 +110,17 @@ fn lookup(
         "No such document revision in this task"
     );
     let (revision, overview, details) = row.unwrap_or((archived, None, None));
-    Ok(Document {
-        remote: checkout.remote.clone(),
-        branch: checkout.branch.clone(),
-        name: name.map(str::to_owned),
-        key: key.to_owned(),
-        revision,
-        overview,
-        details,
+    Ok(View {
+        archive_revision: archived,
+        data: Document {
+            remote: checkout.remote.clone(),
+            branch: checkout.branch.clone(),
+            name: name.map(str::to_owned),
+            key: key.to_owned(),
+            revision,
+            overview,
+            details,
+        },
     })
 }
 
@@ -117,7 +129,7 @@ pub fn read(
     checkout: &Checkout,
     session: Option<&str>,
     input: Read,
-) -> Result<Document> {
+) -> Result<View<Document>> {
     check_key(&input.key)?;
     super::with_task(db, checkout, session, input.name.as_deref(), |db, name| {
         lookup(
@@ -157,7 +169,7 @@ pub fn update(
     let name = input.name.as_deref();
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     super::check_write(&tx, checkout, session, &input.remote, &input.branch, name)?;
-    let mut doc = lookup(&tx, checkout, name, &input.key, None, false)?;
+    let mut doc = lookup(&tx, checkout, name, &input.key, None, false)?.data;
     ensure!(
         input.revision == doc.revision,
         "Revision conflict. Call document_read and reconcile changes before retrying."
@@ -179,6 +191,15 @@ pub(super) fn summaries(
     checkout: &Checkout,
     name: Option<&str>,
 ) -> Result<Vec<Summary>> {
+    summaries_since(db, checkout, name, last_archive(db, checkout, name)?)
+}
+
+fn summaries_since(
+    db: &Connection,
+    checkout: &Checkout,
+    name: Option<&str>,
+    archived: i64,
+) -> Result<Vec<Summary>> {
     // With a single max(), SQLite takes overview from the row with that revision.
     let mut query = db.prepare(
         "SELECT key, max(revision), overview FROM document_revisions
@@ -190,7 +211,7 @@ pub(super) fn summaries(
             checkout.remote,
             checkout.branch,
             name.unwrap_or(DEFAULT),
-            last_archive(db, checkout, name)?
+            archived
         ],
         |r| {
             Ok(Summary {
@@ -208,13 +229,17 @@ pub fn list(
     checkout: &Checkout,
     session: Option<&str>,
     name: Option<&str>,
-) -> Result<Index> {
+) -> Result<View<Index>> {
     super::with_task(db, checkout, session, name, |db, name| {
-        Ok(Index {
-            remote: checkout.remote.clone(),
-            branch: checkout.branch.clone(),
-            name: name.map(str::to_owned),
-            documents: summaries(db, checkout, name)?,
+        let archive_revision = last_archive(db, checkout, name)?;
+        Ok(View {
+            archive_revision,
+            data: Index {
+                remote: checkout.remote.clone(),
+                branch: checkout.branch.clone(),
+                name: name.map(str::to_owned),
+                documents: summaries_since(db, checkout, name, archive_revision)?,
+            },
         })
     })
 }

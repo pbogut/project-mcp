@@ -1,13 +1,44 @@
 import { execFile } from "node:child_process"
+import { createHash } from "node:crypto"
 import { promisify } from "node:util"
 import { Plugin } from "@opencode/plugin"
 import type { SessionStep } from "@opencode/plugin/promise/session"
-import { PlanRpc, type BranchPlan } from "./rpc"
+import { PlanRpc, type BranchPlan, type DocumentSummary, type ReadDocumentInput } from "./rpc"
 
 const run = promisify(execFile)
 
 type Snapshot = BranchPlan & {
-  documents?: { key: string; revision: number; overview: string }[]
+  documents?: DocumentSummary[]
+}
+
+const automaticReads = ["document_plan_read", "document_document_list", "document_document_read"] as const
+type AutomaticRead = typeof automaticReads[number]
+
+async function reader(ctx: Plugin.Context, sessionID: string, action: AutomaticRead) {
+  const { location, agent } = await ctx.session.get({ sessionID })
+  if (location.directory !== ctx.location.directory) return
+  const servers = await ctx.mcp.list({ location })
+  const status = servers.data.find((s) => s.name === "document")?.status.status
+  if (status !== "connected" && status !== "pending") return
+  const check = (action: AutomaticRead) => ctx.permission.assert({
+    sessionID,
+    agent,
+    action,
+    resources: ["*"],
+    metadata: { planMcpAutomatic: true },
+  })
+  await check(action)
+  return {
+    check,
+    async read(command: string, args: string[]) {
+      const { stdout } = await run("document-mcp", [command, "--session-id", sessionID, ...args], {
+        cwd: location.directory,
+        timeout: 2000,
+        maxBuffer: 16 * 1024 * 1024,
+      })
+      return JSON.parse(stdout)
+    },
+  }
 }
 
 async function readPlan(
@@ -15,29 +46,13 @@ async function readPlan(
   sessionID: string,
   { details = false, documents = false } = {},
 ): Promise<Snapshot | undefined> {
-  const { location, agent } = await ctx.session.get({ sessionID })
-  if (location.directory !== ctx.location.directory) return
-  const servers = await ctx.mcp.list({ location })
-  const status = servers.data.find((s) => s.name === "document")?.status.status
-  if (status !== "connected" && status !== "pending") return
-  const check = (action: string) => ctx.permission.assert({
-    sessionID,
-    agent,
-    action,
-    resources: ["*"],
-    metadata: { planMcpAutomatic: true },
-  })
-  await check("document_plan_read")
-  const includeIndex = documents && await check("document_document_list").then(() => true, () => false)
-  const args = ["read", "--session-id", sessionID]
+  const cli = await reader(ctx, sessionID, "document_plan_read")
+  if (!cli) return
+  const includeIndex = documents && await cli.check("document_document_list").then(() => true, () => false)
+  const args = []
   if (details) args.push("--details")
   if (includeIndex) args.push("--documents")
-  const { stdout } = await run("document-mcp", args, {
-    cwd: location.directory,
-    timeout: 2000,
-    maxBuffer: 16 * 1024 * 1024,
-  })
-  const { branch, name, revision, overview, details: notes, documents: index } = JSON.parse(stdout)
+  const { branch, name, revision, overview, details: notes, documents: index } = await cli.read("read", args)
   if (typeof branch !== "string" || !Number.isSafeInteger(revision)) return
   if (name !== undefined && typeof name !== "string") return
   if (overview !== null && typeof overview !== "string") return
@@ -52,6 +67,35 @@ async function readPlan(
     }
   }
   return plan
+}
+
+// Match the chooser's task across reads without sending the origin URL to the TUI.
+function taskID({ remote, branch, name, archive_revision }: {
+  remote: string; branch: string; name?: string; archive_revision: number
+}) {
+  if (typeof remote !== "string" || typeof branch !== "string" || (name !== undefined && typeof name !== "string")) {
+    throw new Error("Invalid task")
+  }
+  if (!Number.isSafeInteger(archive_revision)) throw new Error("Missing archive revision")
+  return createHash("sha256").update(JSON.stringify([remote, branch, name, archive_revision])).digest("hex")
+}
+
+async function listDocuments(ctx: Plugin.Context, sessionID: string) {
+  const cli = await reader(ctx, sessionID, "document_document_list")
+  if (!cli) return {}
+  const index = await cli.read("documents", [])
+  const { branch, name } = index
+  const documents = index.documents.map(({ key, revision, overview }: DocumentSummary) => ({ key, revision, overview }))
+  return { index: { task: taskID(index), branch, ...(name !== undefined && { name }), documents } }
+}
+
+async function readDocument(ctx: Plugin.Context, input: ReadDocumentInput) {
+  const { sessionID, task, key, revision } = input
+  const cli = await reader(ctx, sessionID, "document_document_read")
+  if (!cli) return {}
+  const doc = await cli.read("documents", [`--key=${key}`, "--revision", String(revision)])
+  if (taskID(doc) !== task || doc.key !== key || doc.revision !== revision || typeof doc.details !== "string") return {}
+  return { details: doc.details }
 }
 
 async function restore(ctx: Plugin.Context, { sessionID, messages }: SessionStep) {
@@ -88,7 +132,7 @@ export default Plugin.define({
     // Never open a permission dialog for an automatic read. Explicit tool calls
     // still follow the user's usual approval flow.
     await ctx.permission.hook("evaluate", (event) => {
-      if (["document_plan_read", "document_document_list"].includes(event.action) &&
+      if (automaticReads.some((action) => action === event.action) &&
           event.metadata?.planMcpAutomatic === true && event.effect === "ask") {
         event.effect = "deny"
       }
@@ -102,11 +146,20 @@ export default Plugin.define({
         const plan = await readPlan(ctx, sessionID, { details }).catch(() => undefined)
         return plan ? { plan } : {}
       },
+      async listDocuments(input) {
+        return listDocuments(ctx, (input as { sessionID: string }).sessionID).catch(() => ({}))
+      },
+      async readDocument(input) {
+        return readDocument(ctx, input as ReadDocumentInput).catch(() => ({}))
+      },
     })
     await ctx.tool.hook("execute.after", async (event) => {
       if (event.status !== "completed") return
       if (["document_plan_select", "document_plan_update", "document_plan_archive"].includes(event.tool)) {
         await rpc.events.emit("updated", {}).catch(() => {})
+      }
+      if (event.tool === "document_document_update") {
+        await rpc.events.emit("documentsUpdated", {}).catch(() => {})
       }
     })
   },

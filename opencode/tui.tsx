@@ -1,10 +1,12 @@
 import { Plugin, usePlugin } from "@opencode/plugin/tui"
 import type { PanelInput } from "@opencode/plugin/tui/context"
 import { SyntaxStyle, type ScrollBoxRenderable } from "@opentui/core"
-import { createEffect, createMemo, createSignal, onCleanup, Show } from "solid-js"
-import { preview, watchPlan, type PlanState } from "./plan"
+import { createEffect, createMemo, createSignal, For, on, onCleanup, Show } from "solid-js"
+import { preview, readDocument, watchDocuments, watchPlan, type PlanState, type ReadState } from "./plan"
+import type { DocumentIndex } from "./rpc"
 
 const panelName = "document-mcp.plan"
+const documentsPanel = "document-mcp.documents"
 
 function usePlan(sessionID: () => string, details: boolean) {
   const ctx = usePlugin()
@@ -47,8 +49,13 @@ function Sidebar(props: { sessionID: string }) {
 }
 
 function PlanPanel(props: { panel: PanelInput }) {
-  const ctx = usePlugin()
   const plan = usePlan(() => props.panel.sessionID, true)
+  return <MarkdownPanel panel={props.panel} title="Plan" content={plan()} />
+}
+
+function MarkdownPanel(props: { panel: PanelInput; title: string; content: PlanState; back?: () => void }) {
+  const ctx = usePlugin()
+  const label = props.back ? "Document" : "Plan"
   const syntax = createMemo(() => {
     const { text, markdown } = ctx.theme
     const style = SyntaxStyle.fromTheme([
@@ -69,7 +76,7 @@ function PlanPanel(props: { panel: PanelInput }) {
   let scroll!: ScrollBoxRenderable
   ctx.keymap.layer(() => ({
     commands: [
-      { bind: "escape", run: props.panel.close },
+      { bind: "escape", run: props.back ?? props.panel.close },
       { bind: "q", run: props.panel.close },
       { bind: "f", run: props.panel.toggleFullscreen },
       { bind: "j", run: () => scroll.scrollBy(1) },
@@ -80,16 +87,18 @@ function PlanPanel(props: { panel: PanelInput }) {
   return (
     <box height="100%" paddingX={2} paddingY={1} gap={1}>
       <box flexDirection="row" gap={1} flexShrink={0}>
-        <text fg={ctx.theme.text.base}><b>Plan</b></text>
-        <text fg={ctx.theme.text.muted} flexGrow={1} wrapMode="none" truncate>{plan()?.branch}</text>
-        <Show when={plan()?.overview}>
-          <text fg={ctx.theme.text.muted}>r{plan()?.revision}</text>
+        <text fg={ctx.theme.text.base} wrapMode="none" truncate><b>{props.title}</b></text>
+        <text fg={ctx.theme.text.muted} flexGrow={1} wrapMode="none" truncate>{props.content?.branch}</text>
+        <Show when={props.content?.overview}>
+          <text fg={ctx.theme.text.muted} flexShrink={0}>r{props.content?.revision}</text>
         </Show>
       </box>
       <scrollbox ref={scroll} focused={props.panel.focused} flexGrow={1} minHeight={0} scrollX={false}>
         <Show
-          when={plan()}
-          fallback={<text fg={ctx.theme.text.muted}>{plan() === null ? "Plan unavailable." : "Loading plan…"}</text>}
+          when={props.content}
+          fallback={<text fg={ctx.theme.text.muted}>
+            {props.content === null ? `${label} unavailable.` : `Loading ${label.toLowerCase()}…`}
+          </text>}
         >
           {(current) => (
             <box gap={1} flexShrink={0}>
@@ -107,8 +116,144 @@ function PlanPanel(props: { panel: PanelInput }) {
         </Show>
       </scrollbox>
       <text fg={ctx.theme.text.muted} flexShrink={0}>
-        {props.panel.presentation === "panel" ? "↑/↓ scroll   f fullscreen   esc close" : "↑/↓ scroll   esc close"}
+        ↑/↓ scroll   {props.panel.presentation === "panel" ? "f fullscreen   " : ""}
+        {props.back ? "esc list   q close" : "esc close"}
       </text>
+    </box>
+  )
+}
+
+function DocumentsPanel(props: { panel: PanelInput }) {
+  const ctx = usePlugin()
+  const directory = createMemo(() => ctx.data.session.get(props.panel.sessionID)?.location.directory)
+  const [index, setIndex] = createSignal<ReadState<DocumentIndex>>()
+  const [key, setKey] = createSignal<string>()
+  const [content, setContent] = createSignal<PlanState>()
+  const [query, setQuery] = createSignal("")
+  let lastKey: string | undefined
+
+  function reset() {
+    lastKey = undefined
+    setQuery("")
+    setKey(undefined)
+  }
+
+  createEffect(() => {
+    const cwd = directory()
+    setIndex(undefined)
+    reset()
+    if (!cwd) return
+    let task: string | undefined
+    onCleanup(watchDocuments(ctx, props.panel.sessionID, cwd, (next) => {
+      if (task !== undefined && next?.task !== task) reset()
+      task = next?.task
+      setIndex(next)
+    }))
+  })
+
+  createEffect(() => {
+    const current = index()
+    const entry = current?.documents.find((doc) => doc.key === key())
+    if (!current || !entry) {
+      setContent(undefined)
+      setKey(undefined)
+      return
+    }
+    let active = true
+    onCleanup(() => { active = false })
+    const { task, branch, name } = current
+    const { key: selected, revision, overview } = entry
+    lastKey = selected
+    void readDocument(ctx, props.panel.sessionID, directory()!, { task, key: selected, revision }).then((details) => {
+      if (active) setContent(details === undefined ? null : { branch, name, revision, overview, details })
+    })
+  })
+
+  return (
+    <Show when={key()} fallback={
+      <DocumentList panel={props.panel} index={index()} query={query()} search={setQuery} open={setKey} initialKey={lastKey} />
+    }>
+      {(selected) => (
+        <MarkdownPanel panel={props.panel} title={selected()} content={content()} back={() => setKey(undefined)} />
+      )}
+    </Show>
+  )
+}
+
+function DocumentList(props: {
+  panel: PanelInput
+  index: ReadState<DocumentIndex>
+  initialKey?: string
+  query: string
+  search: (value: string) => void
+  open: (key: string) => void
+}) {
+  const ctx = usePlugin()
+  const [cursor, setCursor] = createSignal(props.initialKey)
+  const normalize = (text: string) => text.replace(/\s+/g, " ").trim().toLowerCase()
+  const rows = createMemo(() => {
+    const query = normalize(props.query)
+    return props.index?.documents.filter((doc) =>
+      normalize(doc.key).includes(query) || normalize(doc.overview).includes(query)
+    ) ?? []
+  })
+  const position = createMemo(() => Math.max(0, rows().findIndex((doc) => doc.key === cursor())))
+  const selectedKey = createMemo(() => rows()[position()]?.key)
+  let scroll!: ScrollBoxRenderable
+  // An unchanged refresh must leave a manually scrolled viewport alone.
+  createEffect(on([selectedKey, position, () => props.query], ([key]) => {
+    if (key) scroll.scrollChildIntoView(`document-${key}`)
+  }))
+  function emptyMessage() {
+    if (props.index === undefined) return "Loading documents…"
+    if (props.index === null) return "Documents unavailable."
+    return props.index.documents.length ? "No matches." : "No documents for this task."
+  }
+  function move(delta: number) {
+    const row = rows()[position() + delta]
+    if (row) setCursor(row.key)
+  }
+  ctx.keymap.layer(() => ({
+    commands: [
+      { bind: "escape", run: props.panel.close },
+      { bind: "up", run: () => move(-1) },
+      { bind: "down", run: () => move(1) },
+    ],
+  }))
+
+  return (
+    <box height="100%" paddingX={2} paddingY={1} gap={1}>
+      <box flexDirection="row" gap={1} flexShrink={0}>
+        <text fg={ctx.theme.text.base}><b>Documents</b></text>
+        <text fg={ctx.theme.text.muted} wrapMode="none" truncate>{props.index?.branch} {props.index?.name}</text>
+      </box>
+      <input focused={props.panel.focused} value={props.query} placeholder="Search documents"
+        focusedTextColor={ctx.theme.text.base} placeholderColor={ctx.theme.text.muted}
+        onInput={(value) => { setCursor(undefined); props.search(value) }}
+        onSubmit={() => {
+          const row = rows()[position()]
+          if (row) props.open(row.key)
+        }}
+      />
+      <scrollbox ref={scroll} flexGrow={1} minHeight={0} scrollX={false}>
+        <For each={rows()} fallback={<text fg={ctx.theme.text.muted}>{emptyMessage()}</text>}>
+          {(doc, i) => {
+            const active = () => i() === position()
+            return (
+              <box id={`document-${doc.key}`} flexShrink={0} paddingBottom={1} onMouseDown={() => props.open(doc.key)}>
+                <box flexDirection="row" gap={1}>
+                  <text fg={ctx.theme.text.base} flexGrow={1} wrapMode="none" truncate>
+                    {active() ? "› " : "  "}<b>{doc.key}</b>
+                  </text>
+                  <text fg={ctx.theme.text.muted} flexShrink={0}>r{doc.revision}</text>
+                </box>
+                <text fg={ctx.theme.text.muted} maxHeight={2} wrapMode="word" truncate>{preview(doc.overview)}</text>
+              </box>
+            )
+          }}
+        </For>
+      </scrollbox>
+      <text fg={ctx.theme.text.muted} flexShrink={0}>↑/↓ select   enter open   esc close</text>
     </box>
   )
 }
@@ -116,16 +261,19 @@ function PlanPanel(props: { panel: PanelInput }) {
 export default Plugin.define({
   id: "document-mcp.tui",
   setup(ctx) {
+    const command = (id: string, name: string, title: string) => ({
+      id, title,
+      palette: true as const,
+      slash: { name },
+      enabled: () => ctx.ui.router.current().type === "session",
+      run: () => { ctx.ui.panel.open(id) },
+    })
     ctx.keymap.layer(() => ({
       mode: "global",
-      commands: [{
-        id: panelName,
-        title: "Show branch plan",
-        palette: true,
-        slash: { name: "plan" },
-        enabled: () => ctx.ui.router.current().type === "session",
-        run: () => { ctx.ui.panel.open(panelName) },
-      }],
+      commands: [
+        command(panelName, "plan", "Show branch plan"),
+        command(documentsPanel, "documents", "Show task documents"),
+      ],
     }))
     const sidebar = ctx.ui.slot({
       prepend: "sidebar.content",
@@ -134,9 +282,14 @@ export default Plugin.define({
     const panel = ctx.ui.slot({
       append: "session.panel",
       render: (input) => (
-        <Show when={input.name === panelName}>
-          <PlanPanel panel={input} />
-        </Show>
+        <>
+          <Show when={input.name === panelName}>
+            <PlanPanel panel={input} />
+          </Show>
+          <Show when={input.name === documentsPanel}>
+            <DocumentsPanel panel={input} />
+          </Show>
+        </>
       ),
     })
     return () => {

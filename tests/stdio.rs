@@ -621,6 +621,63 @@ fn manual_archive_isolates_tasks_and_clears_their_selections() {
 }
 
 #[test]
+fn cli_documents_matches_mcp_for_the_selected_task_and_revision() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = repo(tmp.path(), "shop");
+    let mut client = Client::start(tmp.path(), &dir);
+    let cli = |args: &[&str]| {
+        command(tmp.path())
+            .current_dir(&dir)
+            .args(["documents", "--session-id", "ses_a"])
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let read = |args: &[&str]| -> Value {
+        let output = cli(args);
+        assert!(output.status.success(), "{output:?}");
+        let mut value: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(
+            value.as_object_mut().unwrap().remove("archive_revision"),
+            Some(json!(0))
+        );
+        value
+    };
+
+    client.save_document("-notes", "Tax", "## Rates");
+    assert_eq!(read(&[]), client.content("document_list", json!({})));
+    assert_eq!(read(&["--key=-notes"]), client.document("-notes"));
+    let mut target = client.read();
+    target.as_object_mut().unwrap().remove("overview");
+    target["documents"] = json!({"-notes": 1});
+    client.content("plan_archive", target);
+    client.save_document("-notes", "Replacement", "## Fresh task");
+    for args in [&[][..], &["--key=-notes"][..]] {
+        let result: Value = serde_json::from_slice(&cli(args).stdout).unwrap();
+        assert_eq!(result["archive_revision"], 2);
+    }
+
+    git(&dir, &["switch", "-c", "master"]);
+    assert!(!cli(&[]).status.success());
+    client.session = Some("ses_a");
+    client.select("shipping");
+    client.save_document(REPORT, "Open", "## Findings\n- Issue");
+    let first = client.document(REPORT);
+    client.save_document(REPORT, "Fixed", "## Findings\n- Issue fixed");
+    assert_eq!(read(&[]), client.content("document_list", json!({})));
+    assert_eq!(read(&["--key", REPORT]), client.document(REPORT));
+    assert_eq!(read(&["--key", REPORT, "--revision", "1"]), first);
+    assert!(!cli(&["--revision", "1"]).status.success());
+    assert!(!cli(&["--key", REPORT, "--revision", "3"]).status.success());
+    client.select("other");
+    assert_eq!(
+        read(&["--name", "shipping", "--key", REPORT, "--revision", "1"]),
+        first
+    );
+    assert_eq!(read(&[])["documents"], json!([]));
+}
+
+#[test]
 fn cli_read_matches_mcp_in_the_current_checkout() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = repo(tmp.path(), "shop");
