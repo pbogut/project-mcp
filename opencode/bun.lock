@@ -3,7 +3,7 @@
   "configVersion": 1,
   "workspaces": {
     "": {
-      "name": "opencode-document-mcp",
+      "name": "opencode-project-mcp",
       "dependencies": {
         "@opencode/plugin": "2.6.6",
       },

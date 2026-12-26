@@ -1,15 +1,15 @@
-# document-mcp
+# project-mcp
 
-Keep plans and temporary Markdown documents across sessions and context
-compaction. Each task uses the exact
-`git remote get-url origin` output, full local branch name and, on default
-branches, a task name. Its plan and documents stay on this machine,
-outside the checkout. Each has its own revision history.
+Keep personal settings for each Git repository and track work across sessions.
+All worktrees with the same `origin` share your settings. Plans and temporary
+Markdown documents belong to a branch and, on default branches, a named task.
+Each plan and document has its own revision history. Everything stays in a
+local SQLite database outside the checkout.
 
 ## Run
 
 With Rust and Git installed, run `cargo install --locked --path .` in this
-repository. Configure your MCP client to launch `document-mcp` over stdio in the
+repository. Configure your MCP client to launch `project-mcp` over stdio in the
 worktree. For OpenCode V2, add this server to `opencode.jsonc`:
 
 ```json
@@ -17,16 +17,35 @@ worktree. For OpenCode V2, add this server to `opencode.jsonc`:
   "$schema": "https://opencode.ai/config.json",
   "mcp": {
     "servers": {
-      "document": { "type": "local", "command": ["document-mcp"] }
+      "project": { "type": "local", "command": ["project-mcp"] }
     }
   }
 }
 ```
 
 Keep the default per-directory connection. Each call checks Git in the
-server's working directory. Use a named branch and an `origin` URL without
-embedded credentials. Different URL spellings, including SSH and HTTPS,
-produce separate plans.
+server's working directory. Use an `origin` URL without embedded credentials.
+Plans and documents require a named branch.
+
+## Personal project config
+
+The server stores JSON values by key and the exact output of
+`git remote get-url origin`. Worktrees and clones using that URL and the
+same local database share settings, even with a detached HEAD. SSH and
+HTTPS URLs are separate. No task selection is needed. Archiving a task
+leaves settings alone.
+
+| MCP tool | Arguments | Result |
+| --- | --- | --- |
+| `config_get` | `key` | `{key, value}` if present, otherwise `{key}` |
+| `config_set` | `key`, `value` | Stores or replaces the entire value and returns `{key, value}` |
+| `config_unset` | `key` | Removes the key if present and returns `{key}` |
+
+Keys are literal, case-sensitive names of 1 to 128 characters without control
+characters or surrounding whitespace. Dots have no special meaning. The
+server defines no keys or defaults. JSON `null` is a stored value. The last
+write to a key wins. The plugin never adds settings to the conversation
+automatically. Keep secrets out of settings.
 
 ## Parallel tasks on a default branch
 
@@ -53,10 +72,9 @@ changes, existing named tasks on the former default remain accessible by name.
 
 ## Temporary task documents
 
-Use the `document` server in Plan or Build to keep working notes such as an
-implementation report, even when there is no plan. The skill writing the
-document decides what goes in it. The server stores Markdown and a short
-overview. `plan_update` remains a Plan mode tool.
+Use the `project` server in Plan or Build to keep working notes such as an
+implementation report, even when there is no plan. The server stores
+Markdown and a short overview. `plan_update` remains a Plan mode tool.
 
 1. `document_list` returns the selected task's document keys, revisions and
    overviews. Pass `name` to inspect another task without switching.
@@ -92,22 +110,22 @@ commit.
 
 ## Read plans and documents from the command line
 
-Run `document-mcp read` in a worktree to print the same JSON as `plan_read`.
-On a default branch, use `document-mcp read --name waybar-clock` or pass
+Run `project-mcp read` in a worktree to print the same JSON as `plan_read`.
+On a default branch, use `project-mcp read --name waybar-clock` or pass
 `--session-id <id>` to read that OpenCode session's selection. An explicit
 name takes precedence and leaves the selection unchanged. Add `--details`
 to include the plan's Markdown notes. `--documents` adds the document index
 for the same task, even when the plan overview is null.
 
-Use `document-mcp documents` to list only document summaries. Add `--key`
+Use `project-mcp documents` to list only document summaries. Add `--key`
 to read one document with its full Markdown, and `--revision` to request
 an exact revision. The JSON includes `archive_revision` so viewers can
 detect a new task under a reused name. The same `--name` and `--session-id`
 options apply:
 
 ```sh
-document-mcp documents --name shipping
-document-mcp documents --name shipping --key implementation-report --revision 2
+project-mcp documents --name shipping
+project-mcp documents --name shipping --key implementation-report --revision 2
 ```
 
 ## OpenCode integration
@@ -115,7 +133,7 @@ document-mcp documents --name shipping --key implementation-report --revision 2
 The optional plugin restores the session's plan on the first model step
 after automatic compaction or `/compact`. It adds the branch, task name
 when present, revision and overview to history as a hidden message. With
-permission to run `document_document_list` without a prompt, the message also
+permission to run `project_document_list` without a prompt, the message also
 previews up to 12 documents, including their keys, revisions and short
 summaries. A task with just documents can resume this way. The
 agent compares the notes with the conversation and can use `plan_update`
@@ -145,13 +163,13 @@ loses read access. The panel distinguishes an empty plan from an
 unavailable one. The document list and open document also refresh after
 `document_update` and check for external edits every 15 seconds.
 
-Install the current binary as above. Keep the local MCP server named `document`
+Install the current binary as above. Keep the local MCP server named `project`
 and add the plugin to `plugins` in the same `opencode.jsonc`:
 
 ```json
 {
   "$schema": "https://opencode.ai/config.json",
-  "plugins": ["github:pbogut/document-mcp#master::path:opencode"]
+  "plugins": ["github:pbogut/project-mcp#master::path:opencode"]
 }
 ```
 
@@ -159,21 +177,23 @@ OpenCode tracks the `master` branch. To update both components from GitHub
 without a local checkout, run:
 
 ```sh
-cargo install --locked --git https://github.com/pbogut/document-mcp.git
-opencode plugin update 'github:pbogut/document-mcp#master::path:opencode'
+cargo install --locked --git https://github.com/pbogut/project-mcp.git
+opencode plugin update 'github:pbogut/project-mcp#master::path:opencode'
 ```
 
 The plugin runs the CLI in the session directory. Automatic reads require
-permission without a prompt: `document_plan_read` for plans,
-`document_document_list` for summaries and `document_document_read` for
+permission without a prompt: `project_plan_read` for plans,
+`project_document_list` for summaries and `project_document_read` for
 the selected document. Explicit tool calls still follow the usual
-permission rules. Keep `document-mcp` on the OpenCode
+permission rules. Keep `project-mcp` on the OpenCode
 server's `PATH` and use the same `XDG_STATE_HOME` for both. With no active
 task, no selection on a default branch, a disabled server or a failed read,
 the session continues without the extra message.
 
-To try the plugin before installing it, configure the `document` server as
-shown under [Run](#run), then run these commands from this repository:
+The local trial also uses your usual database and runs the
+[first-run migration](#upgrading-from-document-mcp-or-plan-mcp).
+Configure the `project` server as shown under [Run](#run), then run these
+commands from this repository:
 
 ```sh
 cargo build --locked
@@ -184,7 +204,7 @@ PATH="$PWD/target/debug:$PATH" \
 
 This starts a private OpenCode server using the local binary and your usual
 plan database. Open a session and compare `/plan` with the output of
-`target/debug/document-mcp read --details`. On a default branch, select a task
+`target/debug/project-mcp read --details`. On a default branch, select a task
 first and add `--name <task>` to the command. To check recovery, run
 `/compact` with a saved plan, then ask for the restored revision without
 calling any tools.
@@ -218,26 +238,19 @@ The host still controls tool permissions.
    and preserves omitted fields. Read the details before replacing them.
    If another client saved first, reread the plan and reconcile the edits.
 
-## Upgrading from plan-mcp
+## Upgrading from document-mcp or plan-mcp
 
-The new database is `$XDG_STATE_HOME/document-mcp/documents.db`, defaulting
-to `~/.local/state/document-mcp/documents.db`. To keep existing tasks, stop
-old clients and copy their database before the first run. SQLite's backup
-command includes committed changes still in the write-ahead log.
+Stop old clients before the first run. Change the command to `project-mcp`,
+the OpenCode server name to `project` and any explicit tool permissions to
+the new prefix, for example `project_plan_read`. Update the plugin too.
 
-```sh
-state="${XDG_STATE_HOME:-$HOME/.local/state}"
-mkdir -m 700 -p "$state/document-mcp"
-if [ ! -e "$state/document-mcp/documents.db" ]; then
-  sqlite3 -readonly "$state/plan-mcp/plans.db" ".backup '$state/document-mcp/documents.db'"
-fi
-```
-
-Replace the executable with `document-mcp` and change the OpenCode server
-name to `document`. Update any explicit permission rules to use the new
-prefix, for example `document_plan_read`. Reconnect existing clients.
-The first 0.3.0 process upgrades the copy in one transaction. The old and new
-databases are independent after the copy.
+The database lives at `$XDG_STATE_HOME/project-mcp/project.db`, normally
+`~/.local/state/project-mcp/project.db`. If it doesn't exist, the first run
+uses SQLite's backup API to copy `document-mcp/documents.db` from the same
+state directory, including committed changes in the write-ahead log. If
+that file is absent, it looks for `plan-mcp/plans.db` instead. It upgrades
+the copy in a transaction. The old database stays in place. Subsequent
+writes to either database are independent.
 
 ## Related branches
 
@@ -281,8 +294,8 @@ tasks on that branch stay active.
 Run these commands from any directory:
 
 ```sh
-document-mcp archive-missing --dry-run
-document-mcp archive-missing
+project-mcp archive-missing --dry-run
+project-mcp archive-missing
 ```
 
 The command checks worktree roots seen when reading or saving an active task.

@@ -7,7 +7,19 @@ use serde::{Deserialize, Serialize};
 
 use crate::checkout::Checkout;
 
+pub mod config;
 pub mod documents;
+
+fn check_key(key: &str) -> Result<()> {
+    ensure!(
+        !key.is_empty()
+            && key == key.trim()
+            && key.chars().count() <= 128
+            && !key.chars().any(char::is_control),
+        "Use a nonempty key of at most 128 characters without control characters or surrounding whitespace."
+    );
+    Ok(())
+}
 
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -48,7 +60,7 @@ pub fn open(path: &Path) -> Result<Connection> {
     db.execute_batch("PRAGMA journal_mode = WAL;")?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let version: i64 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
-    ensure!(version <= 3, "This database needs a newer document-mcp");
+    ensure!(version <= 4, "This database needs a newer project-mcp");
     if version == 0 {
         tx.execute_batch(
             "CREATE TABLE plan_revisions (
@@ -89,7 +101,15 @@ pub fn open(path: &Path) -> Result<Connection> {
     }
     if version < 3 {
         tx.execute_batch(include_str!("documents.sql"))?;
-        tx.pragma_update(None, "user_version", 3)?;
+    }
+    if version < 4 {
+        tx.execute_batch(
+            "CREATE TABLE project_config (
+                remote_url TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL,
+                PRIMARY KEY (remote_url, key)
+            );",
+        )?;
+        tx.pragma_update(None, "user_version", 4)?;
     }
     tx.commit()?;
     Ok(db)

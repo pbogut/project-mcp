@@ -14,7 +14,7 @@ const checkpoint = { type: "compaction", id: "c1", status: "completed" }
 const plan = { branch: "checkout", revision: 3, overview: "Verify discounts" }
 
 beforeAll(() => {
-  const command = join(directory, "document-mcp")
+  const command = join(directory, "project-mcp")
   writeFileSync(command, `#!/bin/sh
 case "$*" in
   "read --session-id ses_test") cat ./result.json ;;
@@ -74,7 +74,7 @@ async function setup(status = "connected") {
       context: async () => history,
       get: async () => ({ location: { directory }, agent: "plan" }),
     },
-    mcp: { list: async () => ({ data: [{ name: "document", status: { status } }] }) },
+    mcp: { list: async () => ({ data: [{ name: "project", status: { status } }] }) },
     permission: {
       assert: assertPermission,
       hook(name: string, callback: typeof evaluate) {
@@ -104,7 +104,7 @@ test("the viewer lists all summaries and reads only the selected task, key and r
   }))
   const { index } = await listDocuments(input)
   expect(index).toEqual({ task: expect.any(String), branch: "master", name: "shipping", documents })
-  expect(assertPermission.mock.calls.map(([p]) => p.action)).toEqual(["document_document_list"])
+  expect(assertPermission.mock.calls.map(([p]) => p.action)).toEqual(["project_document_list"])
   const selection = { ...input, task: index!.task, key: entry.key, revision: entry.revision }
   const details = "## Findings\n- Fixed"
   const save = (changes = {}) => writeFileSync(join(directory, "document.json"), JSON.stringify({
@@ -112,7 +112,7 @@ test("the viewer lists all summaries and reads only the selected task, key and r
   }))
   save()
   expect(await readDocument(selection)).toEqual({ details })
-  expect(assertPermission.mock.calls.at(-1)?.[0].action).toBe("document_document_read")
+  expect(assertPermission.mock.calls.at(-1)?.[0].action).toBe("project_document_read")
   for (const change of [
     { remote: "other" }, { branch: "main" }, { name: "tax" }, { archive_revision: 1 }, { key: "other" }, { revision: 3 },
   ]) {
@@ -162,8 +162,8 @@ test("the full plan uses --details and preserves Markdown without exposing the r
 
 test("selection, updates and archiving refresh both views without sending plan data", async () => {
   const { afterTool, emit } = await setup()
-  await afterTool({ tool: "document_plan_read", status: "completed" })
-  for (const tool of ["document_plan_select", "document_plan_update", "document_plan_archive"]) {
+  await afterTool({ tool: "project_plan_read", status: "completed" })
+  for (const tool of ["project_plan_select", "project_plan_update", "project_plan_archive"]) {
     await afterTool({ tool, status: "error" })
     expect(emit).not.toHaveBeenCalled()
     await afterTool({ tool, status: "completed" })
@@ -180,7 +180,7 @@ test("restore the current overview once per successful checkpoint", async () => 
   expect(assertPermission).toHaveBeenCalledWith({
     sessionID: "ses_test",
     agent: "plan",
-    action: "document_plan_read",
+    action: "project_plan_read",
     resources: ["*"],
     metadata: { planMcpAutomatic: true },
   })
@@ -203,16 +203,16 @@ test("restore a report-only task once, without the body or a request to create a
   const snapshot = { ...task, documents: [{ ...report, details: "private report" }] }
   writeCliResult(task, snapshot)
   const [message] = await runStep()
-  expect(assertPermission.mock.calls.map(([input]) => input.action)).toEqual(["document_plan_read", "document_document_list"])
+  expect(assertPermission.mock.calls.map(([input]) => input.action)).toEqual(["project_plan_read", "project_document_list"])
   expect(JSON.parse(message.text.split("\n")[1])).toEqual({ ...task, documents: [report] })
   expect(message.text).toContain("document_read")
   expect(message.text).not.toContain("private report")
   expect(message.text).not.toContain("plan_update")
   expect(await runStep()).toEqual([])
   expect(await read({ sessionID: "ses_test" })).toEqual({ plan: task })
-  await afterTool({ tool: "document_document_update", status: "error" })
+  await afterTool({ tool: "project_document_update", status: "error" })
   expect(emit).not.toHaveBeenCalled()
-  await afterTool({ tool: "document_document_update", status: "completed" })
+  await afterTool({ tool: "project_document_update", status: "completed" })
   expect(emit).toHaveBeenCalledWith("documentsUpdated", {})
 })
 
@@ -221,7 +221,7 @@ test("denied document listing preserves plan recovery without previewing documen
   history.push(checkpoint)
   writeCliResult({ ...plan, documents: [{ key: "private", revision: 1, overview: "hidden" }] })
   assertPermission.mockImplementation(async (input) => {
-    if (input.action !== "document_document_list") return
+    if (input.action !== "project_document_list") return
     const request: PermissionEvaluation = { ...input, effect: "ask" }
     evaluate(request)
     if (request.effect === "deny") throw new Error("denied")

@@ -19,6 +19,19 @@ pub struct Checkout {
     pub default_branch: Option<String>,
 }
 
+// Personal settings need only the repository identity, even with a detached HEAD.
+pub fn origin() -> Result<String> {
+    let remote = git(
+        &["remote", "get-url", "origin"],
+        "Configure a Git remote named origin",
+    )?;
+    ensure!(
+        safe_remote(&remote),
+        "Use an origin URL without embedded credentials or query parameters"
+    );
+    Ok(remote)
+}
+
 impl Checkout {
     pub fn requires_name(&self, branch: &str) -> bool {
         matches!(branch, "main" | "master") || self.default_branch.as_deref() == Some(branch)
@@ -36,14 +49,7 @@ impl Checkout {
         let branch = head
             .strip_prefix("refs/heads/")
             .context("Expected a local branch")?;
-        let remote = git(
-            &["remote", "get-url", "origin"],
-            "Configure a Git remote named origin",
-        )?;
-        ensure!(
-            safe_remote(&remote),
-            "Use an origin URL without embedded credentials or query parameters"
-        );
+        let remote = origin()?;
         // Use the local symbolic ref. Some bare clones don't have one.
         let default_branch = git(
             &["symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"],

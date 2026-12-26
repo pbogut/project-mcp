@@ -3,6 +3,7 @@ mod store;
 
 use std::{
     env, fs,
+    io::ErrorKind,
     path::PathBuf,
     sync::{Arc, Mutex},
 };
@@ -13,14 +14,14 @@ use rmcp::{
     Json, ServerHandler, ServiceExt, handler::server::wrapper::Parameters,
     model::RequestMetaObject, tool, tool_handler, tool_router,
 };
-use rusqlite::Connection;
+use rusqlite::{Connection, MAIN_DB, OpenFlags, backup::NO_PROGRESS};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use checkout::{Checkout, LocalGit};
-use store::{Archive, Parent, Plan, Plans, documents};
+use store::{Archive, Parent, Plan, Plans, config, documents};
 
-/// Store local plans and temporary task documents in the current Git context.
+/// Run the MCP server for personal project settings, plans and task documents.
 #[derive(Parser)]
 #[command(version)]
 struct Cli {
@@ -68,18 +69,38 @@ enum Command {
     },
 }
 
-fn database_path() -> Result<PathBuf> {
+fn open_database() -> Result<Connection> {
     let state = env::var_os("XDG_STATE_HOME")
         .map(PathBuf::from)
         .filter(|p| p.is_absolute())
         .or_else(|| env::home_dir().map(|p| p.join(".local/state")))
         .context("Set XDG_STATE_HOME or HOME to a local directory")?;
-    let dir = state.join("document-mcp");
+    let dir = state.join("project-mcp");
     let mut builder = fs::DirBuilder::new();
     #[cfg(unix)]
     std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
     builder.recursive(true).create(&dir)?;
-    Ok(dir.join("documents.db"))
+    let path = dir.join("project.db");
+    if !path.try_exists()? {
+        for legacy in ["document-mcp/documents.db", "plan-mcp/plans.db"] {
+            let source = state.join(legacy);
+            if source.try_exists()? {
+                // Include committed WAL entries. Concurrent first starts must never
+                // see a partial copy or replace a database another process opened.
+                let old = Connection::open_with_flags(&source, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+                let copy = tempfile::NamedTempFile::new_in(&dir)?.into_temp_path();
+                old.backup(MAIN_DB, &copy, NO_PROGRESS)
+                    .with_context(|| format!("Cannot migrate {}", source.display()))?;
+                if let Err(e) = copy.persist_noclobber(&path)
+                    && e.error.kind() != ErrorKind::AlreadyExists
+                {
+                    return Err(e.into());
+                }
+                break;
+            }
+        }
+    }
+    store::open(&path)
 }
 
 struct Server {
@@ -137,11 +158,13 @@ struct Children {
 }
 
 #[tool_handler(
-    name = "document-mcp",
+    name = "project-mcp",
     instructions = "Use plan_read when starting or resuming feature work, including after compaction. \
     On main, master or the default branch, use plan_list and plan_select if no plan is selected \
     or the task changes. Resume matching work or choose a new descriptive name from the assignment \
     without asking the user. Copy the name into updates. Other branches use one unnamed task. \
+    config_get, config_set and config_unset access one JSON value by literal key. \
+    Local worktrees and clones with the same origin share these settings. \
     Tasks can have temporary Markdown documents even without a plan. In Plan or Build, use \
     document_list, document_read and document_update for these notes. Read full details before \
     replacing a document. To present a saved version, read that exact revision with details. \
@@ -162,18 +185,72 @@ impl Server {
         &self,
         action: impl FnOnce(&mut Connection, &Checkout) -> Result<T> + Send + 'static,
     ) -> Result<Json<T>, String> {
+        self.run_with(Checkout::current, action).await
+    }
+
+    async fn run_with<C: 'static, T: Send + 'static>(
+        &self,
+        context: fn() -> Result<C>,
+        action: impl FnOnce(&mut Connection, &C) -> Result<T> + Send + 'static,
+    ) -> Result<Json<T>, String> {
         let db = self.db.clone();
         tokio::task::spawn_blocking(move || {
-            let checkout = Checkout::current()?;
+            let context = context()?;
             let mut db = db
                 .lock()
                 .map_err(|_| anyhow::anyhow!("Database unavailable"))?;
-            action(&mut db, &checkout)
+            action(&mut db, &context)
         })
         .await
         .map_err(|e| e.to_string())?
         .map(Json)
         .map_err(|e| e.to_string())
+    }
+
+    /// Read one personal setting for this origin. An unset key has no value field.
+    #[tool(annotations(read_only_hint = true, open_world_hint = false))]
+    async fn config_get(
+        &self,
+        Parameters(input): Parameters<config::Key>,
+    ) -> Result<Json<config::Setting>, String> {
+        self.run_with(checkout::origin, move |db, remote| {
+            config::get(db, remote, input.key)
+        })
+        .await
+    }
+
+    /// Set or replace a personal JSON setting for all local worktrees with this origin.
+    #[tool(annotations(
+        read_only_hint = false,
+        destructive_hint = true,
+        idempotent_hint = true,
+        open_world_hint = false
+    ))]
+    async fn config_set(
+        &self,
+        Parameters(input): Parameters<config::Set>,
+    ) -> Result<Json<config::Setting>, String> {
+        self.run_with(checkout::origin, move |db, remote| {
+            config::set(db, remote, input)
+        })
+        .await
+    }
+
+    /// Remove one personal setting for this origin. Already unset keys stay unset.
+    #[tool(annotations(
+        read_only_hint = false,
+        destructive_hint = true,
+        idempotent_hint = true,
+        open_world_hint = false
+    ))]
+    async fn config_unset(
+        &self,
+        Parameters(input): Parameters<config::Key>,
+    ) -> Result<Json<config::Setting>, String> {
+        self.run_with(checkout::origin, move |db, remote| {
+            config::unset(db, remote, input.key)
+        })
+        .await
     }
 
     /// List active tasks and whether a name is required. A null overview means documents only.
@@ -348,7 +425,7 @@ impl Server {
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
-    let mut db = store::open(&database_path()?)?;
+    let mut db = open_database()?;
     match cli.command {
         Some(Command::Read {
             session_id,

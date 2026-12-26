@@ -58,15 +58,8 @@ pub struct Document {
 }
 
 fn check_key(key: &str) -> Result<()> {
-    ensure!(
-        key != "plan"
-            && !key.is_empty()
-            && key == key.trim()
-            && key.chars().count() <= 128
-            && !key.chars().any(char::is_control),
-        "Use a nonempty key of at most 128 characters without control characters or surrounding whitespace. The key plan is reserved."
-    );
-    Ok(())
+    ensure!(key != "plan", "The document key plan is reserved.");
+    super::check_key(key)
 }
 
 fn last_archive(db: &Connection, checkout: &Checkout, name: Option<&str>) -> Result<i64> {

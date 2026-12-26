@@ -11,14 +11,14 @@ type Snapshot = BranchPlan & {
   documents?: DocumentSummary[]
 }
 
-const automaticReads = ["document_plan_read", "document_document_list", "document_document_read"] as const
+const automaticReads = ["project_plan_read", "project_document_list", "project_document_read"] as const
 type AutomaticRead = typeof automaticReads[number]
 
 async function reader(ctx: Plugin.Context, sessionID: string, action: AutomaticRead) {
   const { location, agent } = await ctx.session.get({ sessionID })
   if (location.directory !== ctx.location.directory) return
   const servers = await ctx.mcp.list({ location })
-  const status = servers.data.find((s) => s.name === "document")?.status.status
+  const status = servers.data.find((s) => s.name === "project")?.status.status
   if (status !== "connected" && status !== "pending") return
   const check = (action: AutomaticRead) => ctx.permission.assert({
     sessionID,
@@ -31,7 +31,7 @@ async function reader(ctx: Plugin.Context, sessionID: string, action: AutomaticR
   return {
     check,
     async read(command: string, args: string[]) {
-      const { stdout } = await run("document-mcp", [command, "--session-id", sessionID, ...args], {
+      const { stdout } = await run("project-mcp", [command, "--session-id", sessionID, ...args], {
         cwd: location.directory,
         timeout: 2000,
         maxBuffer: 16 * 1024 * 1024,
@@ -46,9 +46,9 @@ async function readPlan(
   sessionID: string,
   { details = false, documents = false } = {},
 ): Promise<Snapshot | undefined> {
-  const cli = await reader(ctx, sessionID, "document_plan_read")
+  const cli = await reader(ctx, sessionID, "project_plan_read")
   if (!cli) return
-  const includeIndex = documents && await cli.check("document_document_list").then(() => true, () => false)
+  const includeIndex = documents && await cli.check("project_document_list").then(() => true, () => false)
   const args = []
   if (details) args.push("--details")
   if (includeIndex) args.push("--documents")
@@ -81,7 +81,7 @@ function taskID({ remote, branch, name, archive_revision }: {
 }
 
 async function listDocuments(ctx: Plugin.Context, sessionID: string) {
-  const cli = await reader(ctx, sessionID, "document_document_list")
+  const cli = await reader(ctx, sessionID, "project_document_list")
   if (!cli) return {}
   const index = await cli.read("documents", [])
   const { branch, name } = index
@@ -91,7 +91,7 @@ async function listDocuments(ctx: Plugin.Context, sessionID: string) {
 
 async function readDocument(ctx: Plugin.Context, input: ReadDocumentInput) {
   const { sessionID, task, key, revision } = input
-  const cli = await reader(ctx, sessionID, "document_document_read")
+  const cli = await reader(ctx, sessionID, "project_document_read")
   if (!cli) return {}
   const doc = await cli.read("documents", [`--key=${key}`, "--revision", String(revision)])
   if (taskID(doc) !== task || doc.key !== key || doc.revision !== revision || typeof doc.details !== "string") return {}
@@ -127,7 +127,7 @@ async function restore(ctx: Plugin.Context, { sessionID, messages }: SessionStep
 }
 
 export default Plugin.define({
-  id: "document-mcp",
+  id: "project-mcp",
   async setup(ctx) {
     // Never open a permission dialog for an automatic read. Explicit tool calls
     // still follow the user's usual approval flow.
@@ -155,10 +155,10 @@ export default Plugin.define({
     })
     await ctx.tool.hook("execute.after", async (event) => {
       if (event.status !== "completed") return
-      if (["document_plan_select", "document_plan_update", "document_plan_archive"].includes(event.tool)) {
+      if (["project_plan_select", "project_plan_update", "project_plan_archive"].includes(event.tool)) {
         await rpc.events.emit("updated", {}).catch(() => {})
       }
-      if (event.tool === "document_document_update") {
+      if (event.tool === "project_document_update") {
         await rpc.events.emit("documentsUpdated", {}).catch(() => {})
       }
     })

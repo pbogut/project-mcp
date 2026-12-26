@@ -30,7 +30,7 @@ fn repo(state: &Path, name: &str) -> PathBuf {
 }
 
 fn command(state: &Path) -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_document-mcp"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_project-mcp"));
     command.env("XDG_STATE_HOME", state);
     command
 }
@@ -145,6 +145,173 @@ impl Drop for Client {
 }
 
 const REPORT: &str = "implementation-report";
+
+#[test]
+fn settings_follow_origin_across_worktrees_and_clones_without_selecting_a_task() {
+    let tmp = tempfile::tempdir().unwrap();
+    let state = tmp.path();
+    let dir = repo(state, "shop");
+    git(&dir, &["switch", "-c", "main"]);
+    commit(&dir, "Initial");
+    git(&dir, &["worktree", "add", "-qb", "feature/tax", "../tax"]);
+    let mut main = Client::start(state, &dir);
+    let mut tax = Client::start(state, &state.join("tax"));
+    let key = json!({"key":"a.b"});
+    let first = json!({"key":"a.b","value":"first"});
+    assert_eq!(main.content("config_get", key.clone()), key);
+    assert_eq!(main.content("config_set", first.clone()), first);
+    assert_eq!(main.content("plan_list", json!({}))["plans"], json!([]));
+    assert_eq!(tax.content("config_get", key.clone()), first);
+    let plan = tax.save("Tax", "notes");
+    tax.content(
+        "plan_archive",
+        json!({"remote":plan["remote"], "branch":plan["branch"], "revision":plan["revision"]}),
+    );
+    git(&state.join("tax"), &["switch", "--detach"]);
+    assert_eq!(tax.content("config_get", key.clone()), first);
+    let second = json!({"key":"a.b","value":"second"});
+    tax.content("config_set", second.clone());
+    assert_eq!(main.content("config_get", key.clone()), second);
+    drop(main);
+    drop(tax);
+
+    let other = repo(state, "clone");
+    let mut clone = Client::start(state, &other);
+    assert_eq!(clone.content("config_get", key.clone()), second);
+    git(
+        &other,
+        &[
+            "remote",
+            "set-url",
+            "origin",
+            "https://example.test/shop.git",
+        ],
+    );
+    assert_eq!(clone.content("config_get", key.clone()), key);
+    clone.content("config_set", first.clone());
+    let mut main = Client::start(state, &dir);
+    assert_eq!(main.content("config_unset", key.clone()), key);
+    assert_eq!(main.content("config_unset", key.clone()), key);
+    assert_eq!(main.content("config_get", key.clone()), key);
+    assert_eq!(clone.content("config_get", key), first);
+}
+
+#[test]
+fn settings_preserve_json_types_and_reject_invalid_keys_and_unsafe_origins() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = repo(tmp.path(), "shop");
+    let mut client = Client::start(tmp.path(), &dir);
+    let nested = json!({"key":"a","value":{"b":["x", 2, null], "c":true}});
+    client.content("config_set", nested.clone());
+    let numbers = "[0.9999999999999999,184467440737095516161]";
+    client.content(
+        "config_set",
+        json!({"key":"numbers","value":serde_json::from_str::<Value>(numbers).unwrap()}),
+    );
+    assert_eq!(
+        client.content("config_get", json!({"key":"numbers"}))["value"].to_string(),
+        numbers
+    );
+    for value in [json!(false), json!(0), json!(""), json!([]), Value::Null] {
+        let expected = json!({"key":"a.b", "value":value});
+        assert_eq!(client.content("config_set", expected.clone()), expected);
+        assert_eq!(client.content("config_get", json!({"key":"a.b"})), expected);
+    }
+    client.content("config_unset", json!({"key":"a.b"}));
+    assert_eq!(client.content("config_get", json!({"key":"a"})), nested);
+    for key in ["", " bad", "bad\nkey", &"x".repeat(129)] {
+        assert_eq!(
+            client.call("config_set", json!({"key":key, "value":1}))["isError"],
+            true
+        );
+    }
+    for url in [
+        "https://token@example.test/shop.git",
+        "https://example.test/shop?token=x",
+    ] {
+        git(&dir, &["remote", "set-url", "origin", url]);
+        for tool in ["config_get", "config_unset", "config_set"] {
+            let mut input = json!({"key":"a"});
+            if tool == "config_set" {
+                input["value"] = json!(1);
+            }
+            let error = client.call(tool, input);
+            assert_eq!(error["isError"], true);
+            assert!(!error.to_string().contains(url));
+        }
+    }
+}
+
+#[test]
+fn first_start_copies_document_history_and_selections_including_the_wal() {
+    let tmp = tempfile::tempdir().unwrap();
+    let state = tmp.path();
+    let dir = repo(state, "shop");
+    git(&dir, &["switch", "-c", "master"]);
+    let mut client = Client::start(state, &dir);
+    client.session = Some("ses_old");
+    client.select("shipping");
+    client.save("Ship", "Plan notes");
+    client.save_document(REPORT, "First", "original");
+    client.save_document(REPORT, "Second", "updated");
+    drop(client);
+
+    let old = state.join("document-mcp/documents.db");
+    std::fs::create_dir(old.parent().unwrap()).unwrap();
+    std::fs::rename(state.join("project-mcp/project.db"), &old).unwrap();
+    let legacy = rusqlite::Connection::open(&old).unwrap();
+    legacy
+        .execute_batch(
+            "DROP TABLE IF EXISTS project_config;
+             PRAGMA user_version=3;
+             PRAGMA wal_checkpoint(TRUNCATE);
+             UPDATE plan_revisions SET overview='In WAL';",
+        )
+        .unwrap();
+    assert!(old.with_extension("db-wal").metadata().unwrap().len() > 0);
+
+    let start = || {
+        let mut client = Client::start(state, &dir);
+        client.session = Some("ses_old");
+        assert_eq!(client.read()["overview"], "In WAL");
+        client
+    };
+    let mut a = std::thread::scope(|s| {
+        let b = s.spawn(start);
+        let a = start();
+        assert_eq!(b.join().unwrap().document(REPORT)["details"], "updated");
+        a
+    });
+    let first = a.content(
+        "document_read",
+        json!({"key":REPORT, "revision":1, "details":true}),
+    );
+    assert_eq!(first["details"], "original");
+    a.content("config_set", json!({"key":"a.b", "value":"first"}));
+    a.save("New database", "New notes");
+    drop(a);
+    let mut restarted = Client::start(state, &dir);
+    restarted.session = Some("ses_old");
+    assert_eq!(restarted.read()["overview"], "New database");
+    assert_eq!(
+        legacy
+            .query_row("SELECT count(*) FROM plan_revisions", [], |r| r
+                .get::<_, i64>(0))
+            .unwrap(),
+        1
+    );
+}
+
+#[test]
+fn failed_migration_does_not_leave_an_empty_project_database() {
+    let tmp = tempfile::tempdir().unwrap();
+    let state = tmp.path();
+    std::fs::create_dir(state.join("document-mcp")).unwrap();
+    std::fs::write(state.join("document-mcp/documents.db"), b"invalid database").unwrap();
+    let result = command(state).arg("archive-missing").output().unwrap();
+    assert!(!result.status.success());
+    assert!(!state.join("project-mcp/project.db").exists());
+}
 
 #[test]
 fn report_without_a_plan_survives_restart_and_presents_an_exact_revision() {

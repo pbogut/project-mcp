@@ -5,8 +5,8 @@ import { createEffect, createMemo, createSignal, For, on, onCleanup, Show } from
 import { preview, readDocument, watchDocuments, watchPlan, type PlanState, type ReadState } from "./plan"
 import type { DocumentIndex } from "./rpc"
 
-const panelName = "document-mcp.plan"
-const documentsPanel = "document-mcp.documents"
+const panelName = "project-mcp.plan"
+const documentsPanel = "project-mcp.documents"
 
 function usePlan(sessionID: () => string, details: boolean) {
   const ctx = usePlugin()
@@ -259,7 +259,7 @@ function DocumentList(props: {
 }
 
 export default Plugin.define({
-  id: "document-mcp.tui",
+  id: "project-mcp.tui",
   setup(ctx) {
     const command = (id: string, name: string, title: string) => ({
       id, title,

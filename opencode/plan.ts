@@ -82,7 +82,7 @@ function watchTask<T>(
       case "vcs.branch.updated":
       case "mcp.status.changed":
         if (event.location?.directory !== directory) return
-        if (event.type === "mcp.status.changed" && event.data.server !== "document") return
+        if (event.type === "mcp.status.changed" && event.data.server !== "project") return
         break
       default:
         return

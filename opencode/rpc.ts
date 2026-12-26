@@ -19,7 +19,7 @@ const documentRevisionProperties = {
 }
 
 export const PlanRpc = Rpc.define({
-  id: "document-mcp",
+  id: "project-mcp",
   methods: {
     read: {
       input: {
