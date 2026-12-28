@@ -171,8 +171,14 @@ summaries. A task with just documents can resume this way. The
 agent compares the notes with the conversation and can use `plan_update`
 to record missing decisions or progress. The plugin never writes revisions.
 
-In an OpenCode session, type `/plan` and press `Enter` while **Show branch
-plan** is highlighted, or click **Plan** in the sidebar. Both open the
+The **Documents** sidebar section counts the selected task's readable
+documents and lists their names. A saved plan counts once and appears
+first. Click the heading to collapse or expand the list. An empty task shows
+**Documents (0)**. The section disappears when there's no selected task on
+a default branch or neither read is available.
+
+Type `/plan` and press `Enter` while **Show branch plan** is highlighted,
+or click **Plan** under **Documents**. Both open the
 panel locally. If you dismiss the suggestions with `Esc` or a space first,
 `Enter` sends `/plan` to the model as a message.
 
@@ -186,14 +192,10 @@ Both viewers show the branch, revision, overview and full Markdown notes.
 Scroll with the arrow keys or `j` and `k`. Press `f` to toggle full screen
 and `q` to close. Narrow terminals always use full screen.
 
-The sidebar shows the revision and a four-line preview. Both views show
-the selected task name when present. They refresh after `plan_select`,
-`plan_update` and `plan_archive` in OpenCode and when you change branches
-or worktrees. While open, they check every 15 seconds for edits from other
-clients. The preview disappears when the session has no active plan or
-loses read access. The panel distinguishes an empty plan from an
-unavailable one. The document list and open document also refresh after
-`document_update` and check for external edits every 15 seconds.
+The sidebar and viewers refresh after `plan_select`, `plan_update` and
+`plan_archive` in OpenCode and when you change branches or worktrees.
+The sidebar and document viewer also refresh after `document_update`.
+While open, they check every 15 seconds for edits from other clients.
 
 Install the current binary as above. Keep the local MCP server named `project`
 and add the plugin to `plugins` in the same `opencode.jsonc`:

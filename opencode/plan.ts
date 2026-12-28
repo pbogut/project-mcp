@@ -29,6 +29,19 @@ export function watchPlan(
   })
 }
 
+export function watchDocumentKeys(
+  ctx: Plugin.Context,
+  sessionID: string,
+  directory: string,
+  show: (keys: ReadState<string[]>) => void,
+) {
+  const rpc = ctx.client.rpc(PlanRpc)
+  return watch(ctx, sessionID, directory, show, ["updated", "documentsUpdated"], async () => {
+    const result = await rpc.documentKeys({ sessionID }, { location: { directory } })
+    return (result as { keys?: string[] }).keys
+  })
+}
+
 export function watchDocuments(
   ctx: Plugin.Context,
   sessionID: string,
@@ -75,7 +88,7 @@ function watch<T>(
   read: () => Promise<T | undefined>,
 ) {
   const rpc = ctx.client.rpc(PlanRpc)
-  // An old response must not restore a preview after a branch change or unmount.
+  // Ignore responses from before a branch change or unmount.
   let request = 0
   async function refresh() {
     const current = ++request

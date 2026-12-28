@@ -26,16 +26,18 @@ const documentRevisionProperties = {
   revision: { type: "integer", minimum: 1 },
 }
 
+const sessionInput = {
+  type: "object",
+  properties: { sessionID: { type: "string" } },
+  required: ["sessionID"],
+  additionalProperties: false,
+}
+
 export const PlanRpc = Rpc.define({
   id: "project-mcp",
   methods: {
     readConfig: {
-      input: {
-        type: "object",
-        properties: { sessionID: { type: "string" } },
-        required: ["sessionID"],
-        additionalProperties: false,
-      },
+      input: sessionInput,
       output: {
         type: "object",
         properties: {
@@ -106,13 +108,16 @@ export const PlanRpc = Rpc.define({
         additionalProperties: false,
       },
     },
-    listDocuments: {
-      input: {
+    documentKeys: {
+      input: sessionInput,
+      output: {
         type: "object",
-        properties: { sessionID: { type: "string" } },
-        required: ["sessionID"],
+        properties: { keys: { type: "array", items: { type: "string" } } },
         additionalProperties: false,
       },
+    },
+    listDocuments: {
+      input: sessionInput,
       output: {
         type: "object",
         properties: {

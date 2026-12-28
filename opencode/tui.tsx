@@ -2,47 +2,43 @@ import { Plugin, usePlugin } from "@opencode/plugin/tui"
 import type { PanelInput } from "@opencode/plugin/tui/context"
 import { SyntaxStyle, type ScrollBoxRenderable } from "@opentui/core"
 import { createEffect, createMemo, createSignal, For, on, onCleanup, Show } from "solid-js"
-import { preview, readDocument, watchDocuments, watchPlan, type PlanState, type ReadState } from "./plan"
+import { preview, readDocument, watchDocumentKeys, watchDocuments, watchPlan, type PlanState, type ReadState } from "./plan"
 import type { DocumentIndex } from "./rpc"
 import { configCommand, ConfigPanel, configPanelName } from "./config"
 
 const panelName = "project-mcp.plan"
 const documentsPanel = "project-mcp.documents"
 
-function usePlan(sessionID: () => string, details: boolean) {
+function Sidebar(props: { sessionID: string }) {
   const ctx = usePlugin()
-  const directory = createMemo(() => ctx.data.session.get(sessionID())?.location.directory)
-  const [plan, setPlan] = createSignal<PlanState>()
+  const directory = createMemo(() => ctx.data.session.get(props.sessionID)?.location.directory)
+  const [keys, setKeys] = createSignal<ReadState<string[]>>()
+  const [expanded, setExpanded] = createSignal(true)
 
   createEffect(() => {
     const cwd = directory()
-    setPlan(undefined)
-    if (cwd) onCleanup(watchPlan(ctx, sessionID(), cwd, details, setPlan))
+    setKeys(undefined)
+    if (cwd) onCleanup(watchDocumentKeys(ctx, props.sessionID, cwd, setKeys))
   })
-  return plan
-}
-
-function Sidebar(props: { sessionID: string }) {
-  const ctx = usePlugin()
-  const plan = usePlan(() => props.sessionID, false)
 
   return (
-    <Show when={plan()?.overview}>
-      {(overview) => (
+    <Show when={keys()}>
+      {(entries) => (
         <box flexShrink={0}>
-          <box flexDirection="row" justifyContent="space-between">
-            <text fg={ctx.theme.text.base} onMouseDown={() => ctx.ui.panel.open(panelName)}>
-              <b>Plan</b>
-              <span style={{ fg: ctx.theme.text.faint }}>  /plan</span>
-            </text>
-            <text fg={ctx.theme.text.muted}>r{plan()?.revision}</text>
-          </box>
-          <Show when={plan()?.name}>
-            {(name) => <text fg={ctx.theme.text.base} wrapMode="none" truncate>{name()}</text>}
-          </Show>
-          <text fg={ctx.theme.text.muted} maxHeight={4} wrapMode="word" truncate>
-            {preview(overview())}
+          <text fg={ctx.theme.text.base} onMouseDown={() => setExpanded((open) => !open)}>
+            <b>{expanded() ? "▼" : "▶"} Documents ({entries().length})</b>
           </text>
+          <Show when={expanded()}>
+            <For each={entries()}>
+              {(key) => (
+                <text fg={ctx.theme.text.base} wrapMode="none" truncate
+                  onMouseDown={key === "plan" ? () => ctx.ui.panel.open(panelName) : undefined}>
+                  <span style={{ fg: ctx.theme.text.muted }}>• </span>
+                  {key.charAt(0).toUpperCase() + key.slice(1).replaceAll("-", " ")}
+                </text>
+              )}
+            </For>
+          </Show>
         </box>
       )}
     </Show>
@@ -50,7 +46,14 @@ function Sidebar(props: { sessionID: string }) {
 }
 
 function PlanPanel(props: { panel: PanelInput }) {
-  const plan = usePlan(() => props.panel.sessionID, true)
+  const ctx = usePlugin()
+  const directory = createMemo(() => ctx.data.session.get(props.panel.sessionID)?.location.directory)
+  const [plan, setPlan] = createSignal<PlanState>()
+  createEffect(() => {
+    const cwd = directory()
+    setPlan(undefined)
+    if (cwd) onCleanup(watchPlan(ctx, props.panel.sessionID, cwd, true, setPlan))
+  })
   return <MarkdownPanel panel={props.panel} title="Plan" content={plan()} />
 }
 

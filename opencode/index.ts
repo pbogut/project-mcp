@@ -99,6 +99,21 @@ async function listDocuments(ctx: Plugin.Context, sessionID: string) {
   return { index: { task: taskID(index), branch, ...(name !== undefined && { name }), documents } }
 }
 
+async function documentKeys(ctx: Plugin.Context, sessionID: string) {
+  const cli = await access(ctx, sessionID, "project_document_list").catch(() => undefined)
+  if (!cli) {
+    const plan = await readPlan(ctx, sessionID)
+    if (!plan) return {}
+    return { keys: plan.overview ? ["plan"] : [] }
+  }
+  // Resolve the session once, even when the task changes during a refresh.
+  const includePlan = await cli.check("project_plan_read").then(() => true, () => false)
+  const snapshot = includePlan ? await cli.read("read", ["--documents"]) : await cli.read("documents", [])
+  const keys = snapshot.documents.map((doc: DocumentSummary) => doc.key)
+  if (includePlan && snapshot.overview) keys.unshift("plan")
+  return { keys }
+}
+
 async function readDocument(ctx: Plugin.Context, input: ReadDocumentInput) {
   const { sessionID, task, key, revision } = input
   const cli = await access(ctx, sessionID, "project_document_read")
@@ -186,6 +201,9 @@ export default Plugin.define({
         const { sessionID, details } = input as { sessionID: string; details?: boolean }
         const plan = await readPlan(ctx, sessionID, { details }).catch(() => undefined)
         return plan ? { plan } : {}
+      },
+      async documentKeys(input) {
+        return documentKeys(ctx, (input as { sessionID: string }).sessionID).catch(() => ({}))
       },
       async listDocuments(input) {
         return listDocuments(ctx, (input as { sessionID: string }).sessionID).catch(() => ({}))

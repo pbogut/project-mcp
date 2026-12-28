@@ -20,6 +20,68 @@ const index = {
   ],
 }
 
+test("the sidebar shows only names and a live count for the selected task", async () => {
+  let render!: SlotClaim<"sidebar.content">["render"]
+  const events = new Map<string, () => Promise<void>>()
+  const documentKeys = mock(async (): Promise<{ keys?: string[] }> => ({ keys: ["plan", "implementation-report"] }))
+  const rpc = {
+    documentKeys,
+    events: {
+      on(name: string, handler: () => Promise<void>) {
+        events.set(name, handler)
+        return () => events.delete(name)
+      },
+    },
+  }
+  const open = mock((_name: string) => true)
+  const ctx = {
+    client: { rpc: () => rpc },
+    data: { listen: () => () => {}, session: { get: () => ({ location: { directory: "/checkout" } }) } },
+    theme: { text: {} },
+    keymap: { layer() {} },
+    ui: {
+      panel: { open },
+      slot(claim: SlotClaim) {
+        if (claim.prepend === "sidebar.content") render = claim.render
+        return () => {}
+      },
+    },
+  } as unknown as Plugin.Context
+  await plugin.setup(ctx)
+  const ui = await testRender(() => PluginContextProvider({
+    value: ctx,
+    get children() { return render({ sessionID: "ses_test" }) },
+  }), { width: 35, height: 6 })
+  try {
+    const frame = await ui.waitForFrame((frame) => frame.includes("Documents (2)"))
+    expect(documentKeys).toHaveBeenCalledWith({ sessionID: "ses_test" }, { location: { directory: "/checkout" } })
+    expect(frame.trim().split("\n").map((s) => s.trim())).toEqual(["▼ Documents (2)", "• Plan", "• Implementation report"])
+    await ui.mockMouse.click(3, 1)
+    expect(open).toHaveBeenCalledWith("project-mcp.plan")
+    await ui.mockMouse.click(3, 0)
+    await ui.waitForFrame((frame) => frame.includes("▶ Documents (2)") && !frame.includes("Plan"))
+    documentKeys.mockResolvedValueOnce({ keys: ["implementation-report"] })
+    await events.get("updated")!()
+    await ui.waitForFrame((frame) => frame.includes("▶ Documents (1)") && !frame.includes("report"))
+    await ui.mockMouse.click(3, 0)
+    await ui.waitForFrame((frame) => frame.includes("Implementation report") && !frame.includes("Plan"))
+    documentKeys.mockResolvedValueOnce({ keys: ["plan", "Plan", "api-notes", "api notes"] })
+    await events.get("documentsUpdated")!()
+    const duplicates = await ui.waitForFrame((frame) => frame.includes("Documents (4)"))
+    expect(duplicates.match(/• Plan/g)).toHaveLength(2)
+    expect(duplicates.match(/• Api notes/g)).toHaveLength(2)
+    documentKeys.mockResolvedValueOnce({ keys: [] })
+    await events.get("documentsUpdated")!()
+    await ui.waitForFrame((frame) => frame.trim() === "▼ Documents (0)")
+    documentKeys.mockResolvedValueOnce({})
+    await events.get("updated")!()
+    await ui.waitForFrame((frame) => !frame.trim())
+  } finally {
+    await ui.dispose()
+  }
+  expect(events.size).toBe(0)
+})
+
 async function viewer(command = "documents") {
   let render!: SlotClaim<"session.panel">["render"]
   let refresh!: () => Promise<void>

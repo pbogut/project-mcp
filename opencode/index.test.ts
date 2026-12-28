@@ -50,6 +50,7 @@ async function setup(status = "connected") {
     readConfig: (input: { sessionID: string }) => Promise<{ config?: ConfigSnapshot }>
     writeConfig: (input: ConfigChange & { sessionID: string }) => Promise<{ saved: boolean; error?: string }>
     read: (input: { sessionID: string; details?: boolean }) => Promise<unknown>
+    documentKeys: (input: { sessionID: string }) => Promise<{ keys?: string[] }>
     listDocuments: (input: { sessionID: string }) => Promise<{ index?: DocumentIndex }>
     readDocument: (input: ReadDocumentInput) => Promise<{ details?: string }>
   }
@@ -186,7 +187,40 @@ test("the viewer lists all summaries and reads only the selected task, key and r
   expect(await listDocuments(input)).toEqual({})
 })
 
-test("sidebar reads are scoped to this worktree and omit the remote and details", async () => {
+test("the sidebar returns all keys from one snapshot, with a saved plan first", async () => {
+  const { documentKeys, assertPermission, location } = await setup()
+  const input = { sessionID: "ses_test" }
+  const documents = Array.from({ length: 15 }, (_, i) => ({ key: `note-${i}`, revision: 3, overview: "Private" }))
+  const keys = documents.map((d) => d.key)
+  writeCliResult(plan, { ...plan, documents })
+  expect(await documentKeys(input)).toEqual({ keys: ["plan", ...keys] })
+  expect(assertPermission.mock.calls.map(([p]) => p.action).sort()).toEqual(["project_document_list", "project_plan_read"])
+  writeCliResult(plan, { ...plan, overview: null, documents })
+  expect(await documentKeys(input)).toEqual({ keys })
+  writeCliResult(plan, { ...plan, overview: null, documents: [] })
+  expect(await documentKeys(input)).toEqual({ keys: [] })
+  location.directory = "/other"
+  expect(await documentKeys(input)).toEqual({})
+})
+
+test("the sidebar respects independent permissions for the plan and document list", async () => {
+  const { documentKeys, assertPermission } = await setup()
+  const input = { sessionID: "ses_test" }
+  const documents = [{ key: "implementation-report", revision: 2, overview: "Private" }]
+  writeCliResult(plan, { ...plan, documents })
+  writeFileSync(join(directory, "documents.json"), JSON.stringify({ ...plan, remote: "example", archive_revision: 0, documents }))
+  const denied = new Set(["project_plan_read"])
+  assertPermission.mockImplementation(async ({ action }) => {
+    if (denied.has(action)) throw new Error("denied")
+  })
+  expect(await documentKeys(input)).toEqual({ keys: ["implementation-report"] })
+  denied.add("project_document_list")
+  expect(await documentKeys(input)).toEqual({})
+  denied.delete("project_plan_read")
+  expect(await documentKeys(input)).toEqual({ keys: ["plan"] })
+})
+
+test("plan reads are scoped to this worktree and omit the remote and details", async () => {
   const { read, assertPermission, location } = await setup()
   writeCliResult({ ...plan, remote: "example", details: "notes" })
   const input = { sessionID: "ses_test" }
