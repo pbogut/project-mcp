@@ -230,8 +230,9 @@ and `q` to close. Narrow terminals always use full screen.
 
 The sidebar and viewers refresh after `plan_select`, `plan_update` and
 `plan_archive` in OpenCode and when you change branches or worktrees.
-The sidebar and document viewer also refresh after `document_update`.
-While open, they check every 15 seconds for edits from other clients.
+The sidebar and document viewer also refresh after `document_update` and
+`document_append`. While open, they check every 15 seconds for edits from
+other clients.
 
 Install the current binary as above. Keep the local MCP server named `project`
 and add the plugin to `plugins` in the same `opencode.jsonc`:

@@ -323,14 +323,18 @@ test("restore a report-only task once, without the body or a request to create a
   expect(assertPermission.mock.calls.map(([input]) => input.action)).toEqual(["project_plan_read", "project_document_list"])
   expect(JSON.parse(message.text.split("\n")[1])).toEqual({ ...task, documents: [report] })
   expect(message.text).toContain("document_read")
+  expect(message.text).toContain("document_append")
   expect(message.text).not.toContain("private report")
   expect(message.text).not.toContain("plan_update")
   expect(await runStep()).toEqual([])
   expect(await read({ sessionID: "ses_test" })).toEqual({ plan: task })
-  await afterTool({ tool: "project_document_update", status: "error" })
-  expect(emit).not.toHaveBeenCalled()
-  await afterTool({ tool: "project_document_update", status: "completed" })
-  expect(emit).toHaveBeenCalledWith("documentsUpdated", {})
+  for (const tool of ["project_document_update", "project_document_append"]) {
+    await afterTool({ tool, status: "error" })
+    expect(emit).not.toHaveBeenCalled()
+    await afterTool({ tool, status: "completed" })
+    expect(emit).toHaveBeenCalledWith("documentsUpdated", {})
+    emit.mockClear()
+  }
 })
 
 test("denied document listing preserves plan recovery without previewing documents", async () => {
