@@ -42,7 +42,7 @@ test("the sidebar shows only names and a live count for the selected task", asyn
     ui: {
       panel: { open },
       slot(claim: SlotClaim) {
-        if (claim.prepend === "sidebar.content") render = claim.render
+        if (claim.append === "sidebar.content") render = claim.render
         return () => {}
       },
     },

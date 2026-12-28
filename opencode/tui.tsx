@@ -281,7 +281,7 @@ export default Plugin.define({
       ],
     }))
     const sidebar = ctx.ui.slot({
-      prepend: "sidebar.content",
+      append: "sidebar.content",
       render: (input) => <Sidebar sessionID={input.sessionID} />,
     })
     const panel = ctx.ui.slot({
