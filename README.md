@@ -87,9 +87,9 @@ is missing, only `main` and `master` require names.
 
 Use `plan_list` to see active tasks on this branch. Call `plan_select` with
 `{"name": "waybar-clock"}` to resume that task or start a new one. The
-agent picks a descriptive name from its assignment. The first `plan_update`
-or `document_update` saves the task. An entry with `overview: null` in
-`plan_list` has documents only. Existing plans from 0.1.0
+agent picks a descriptive name from its assignment. The first `plan_update`,
+`document_update` or `document_append` saves the task. An entry with
+`overview: null` in `plan_list` has documents only. Existing plans from 0.1.0
 on these branches appear as `default`.
 
 OpenCode passes `ai.opencode/sessionID` in request metadata. The server
@@ -139,6 +139,39 @@ exact revision with `document_read`, for example
 Check the returned identity and show that Markdown in chat. An unavailable
 revision returns an error. Presentation grants no approval to implement or
 commit.
+
+### Append decisions and progress
+
+Use `document_append` to record a decision without reading the report.
+For the first entry, include an `overview` of up to 2,000 characters:
+
+```json
+{
+  "key": "implementation-report",
+  "overview": "Shipping decisions and checks",
+  "details": "## Tracking\nUse the courier driver so retries follow the same policy."
+}
+```
+
+For later entries, send only the new Markdown:
+
+```json
+{"key":"implementation-report","details":"## Verification\nThe retry test passed."}
+```
+
+The server keeps the existing overview and text, adds a blank line between
+entries if needed and returns the new revision and metadata without the body.
+Concurrent appends both survive. If a call times out, check whether the
+entry was saved before retrying. Repeating an append adds another copy.
+
+These examples target the current checkout and selected task. To guard
+against a switch, copy `remote`, `branch`, `name` if present, `key` and
+`revision` from the last document response. When you supply `remote` or
+`branch`, omitting `name` targets the unnamed task. After a task has been
+archived and its name reused, a revision from the new task is required, even for
+a new key. Use `document_read` with just the key to get the metadata.
+Any revision of that document in the current task works for an append.
+Use `document_update` with the latest revision to replace the report.
 
 ## Read plans and documents from the command line
 

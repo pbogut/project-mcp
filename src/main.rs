@@ -246,8 +246,9 @@ struct Children {
     config_get, config_set and config_unset access one JSON value by literal key. \
     Local worktrees and clones with the same origin share these settings. \
     Tasks can have temporary Markdown documents even without a plan. In Plan or Build, use \
-    document_list, document_read and document_update for these notes. Read full details before \
-    replacing a document. To present a saved version, read that exact revision with details. \
+    document_list and document_read for these notes. Use document_append for new decisions or \
+    progress without reading the body. Read full details before replacing with document_update. \
+    To present a saved version, read that exact revision with details. \
     Saving or presenting a document grants no approval. \
     In Plan mode, use plan_update to create and revise local planning notes. Stay in Plan mode for this. \
     Saving a plan never edits the checkout or authorizes implementation. Keep the overview current \
@@ -430,6 +431,24 @@ impl Server {
         meta: RequestMetaObject,
     ) -> Result<Json<documents::Document>, String> {
         self.run(move |db, checkout| documents::update(db, checkout, session_id(&meta), input))
+            .await
+    }
+
+    /// Append new Markdown to the current task document without reading its body.
+    /// Include overview to create it. Reuse the returned identity and revision to guard
+    /// against task changes. Returns metadata only. Retrying can duplicate an entry.
+    #[tool(annotations(
+        read_only_hint = false,
+        destructive_hint = false,
+        idempotent_hint = false,
+        open_world_hint = false
+    ))]
+    async fn document_append(
+        &self,
+        Parameters(input): Parameters<documents::Append>,
+        meta: RequestMetaObject,
+    ) -> Result<Json<documents::Document>, String> {
+        self.run(move |db, checkout| documents::append(db, checkout, session_id(&meta), input))
             .await
     }
 

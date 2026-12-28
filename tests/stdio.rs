@@ -480,6 +480,131 @@ fn report_without_a_plan_survives_restart_and_presents_an_exact_revision() {
 }
 
 #[test]
+fn append_records_only_new_markdown_and_keeps_previous_revisions() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = repo(tmp.path(), "shop");
+    git(&dir, &["switch", "-c", "main"]);
+    let mut a = Client::start(tmp.path(), &dir);
+    a.session = Some("ses_a");
+    let first = json!({"key":REPORT,"overview":"Decisions","details":"## Start  \n"});
+    assert_eq!(a.call("document_append", first.clone())["isError"], true);
+    let plan = a.select("shipping");
+    let saved = a.content("document_append", first);
+    assert_eq!(saved["name"], "shipping");
+    assert_eq!(saved["revision"], 1);
+    assert!(saved.get("details").is_none());
+    assert_eq!(a.read(), plan);
+    assert_eq!(a.content("plan_list", json!({}))["plans"], json!([plan]));
+
+    let second = a.content("document_append", json!({"key":REPORT,"details":"- Tax"}));
+    assert_eq!(second["revision"], 2);
+    assert_eq!(second["overview"], "Decisions");
+    assert!(second.get("details").is_none());
+    assert_eq!(a.document(REPORT)["details"], "## Start  \n\n- Tax");
+    let pinned = a.content(
+        "document_read",
+        json!({"key":REPORT,"revision":1,"details":true}),
+    );
+    assert_eq!(pinned["details"], "## Start  \n");
+    assert_eq!(a.call("document_update", pinned)["isError"], true);
+    let entry = "\r\n\r\n## Next\n";
+    a.content("document_append", json!({"key":REPORT,"details":entry}));
+    assert_eq!(
+        a.document(REPORT)["details"],
+        "## Start  \n\n- Tax\r\n\r\n## Next\n"
+    );
+}
+
+#[test]
+fn concurrent_appends_keep_both_entries_and_the_original_overview() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = repo(tmp.path(), "shop");
+    let mut a = Client::start(tmp.path(), &dir);
+    let mut b = Client::start(tmp.path(), &dir);
+    let mut left = a.save_document(REPORT, "Decisions", "First\n\n");
+    let mut right = left.clone();
+    left["details"] = json!("Left");
+    right["details"] = json!("Right");
+    right["overview"] = json!("Ignore me");
+    let (a_result, b_result) = std::thread::scope(|s| {
+        let task = s.spawn(|| a.content("document_append", left));
+        let result = b.content("document_append", right);
+        (task.join().unwrap(), result)
+    });
+    assert_ne!(a_result["revision"], b_result["revision"]);
+    let saved = a.document(REPORT);
+    assert_eq!(saved["revision"], 3);
+    assert_eq!(saved["overview"], "Decisions");
+    let expected = if a_result["revision"] == 2 {
+        "First\n\nLeft\n\nRight"
+    } else {
+        "First\n\nRight\n\nLeft"
+    };
+    assert_eq!(saved["details"], expected);
+}
+
+#[test]
+fn append_checks_the_target_and_requires_valid_content() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = repo(tmp.path(), "shop");
+    git(&dir, &["switch", "-c", "main"]);
+    let mut a = Client::start(tmp.path(), &dir);
+    a.session = Some("ses_a");
+    a.select("shipping");
+    for bad in [
+        json!({"key":REPORT,"details":"No summary"}),
+        json!({"key":REPORT,"details":"Bad summary","overview":" "}),
+        json!({"key":"plan","details":"Reserved","overview":"Notes"}),
+        json!({"key":REPORT,"details":" \n","overview":"Notes"}),
+        json!({"key":REPORT,"details":"Future","overview":"Notes","revision":1}),
+    ] {
+        assert_eq!(a.call("document_append", bad)["isError"], true);
+    }
+    assert_eq!(a.content("plan_list", json!({}))["plans"], json!([]));
+    a.session = None;
+    let first = json!({"name":"shipping","key":REPORT,"details":"First","overview":"Notes"});
+    let mut saved = a.content("document_append", first);
+    saved["details"] = json!("Delayed");
+    for key in ["branch", "remote"] {
+        let mut wrong = saved.clone();
+        wrong[key] = json!("other");
+        assert_eq!(a.call("document_append", wrong)["isError"], true);
+    }
+    a.session = Some("ses_a");
+    a.select("other");
+    assert_eq!(a.call("document_append", saved)["isError"], true);
+    assert!(a.document(REPORT)["overview"].is_null());
+    a.select("shipping");
+    assert_eq!(a.document(REPORT)["details"], "First");
+}
+
+#[test]
+fn append_rejects_delayed_entries_after_archive_even_when_the_key_is_reused() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = repo(tmp.path(), "shop");
+    let mut client = Client::start(tmp.path(), &dir);
+    let first = json!({"key":REPORT,"overview":"Notes","details":"Old"});
+    let mut stale = client.content("document_append", first.clone());
+    stale["details"] = json!("Late");
+    let mut target = client.read();
+    target.as_object_mut().unwrap().remove("overview");
+    target["documents"] = json!({REPORT:1});
+    client.content("plan_archive", target);
+    assert_eq!(client.call("document_append", first)["isError"], true);
+    let mut fresh = client.content("document_read", json!({"key":REPORT}));
+    fresh["overview"] = json!("New");
+    fresh["details"] = json!("Fresh");
+    let mut saved = client.content("document_append", fresh);
+    assert_eq!(saved["revision"], 3);
+    assert_eq!(client.call("document_append", stale)["isError"], true);
+    let blind = json!({"key":REPORT,"details":"No revision"});
+    assert_eq!(client.call("document_append", blind)["isError"], true);
+    saved["details"] = json!("Next");
+    client.content("document_append", saved);
+    assert_eq!(client.document(REPORT)["details"], "Fresh\n\nNext");
+}
+
+#[test]
 fn archiving_rejects_stale_documents_and_starts_a_clean_task() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = repo(tmp.path(), "shop");
@@ -541,8 +666,10 @@ fn delayed_first_save_cannot_cross_task_archives() {
         owner.select("shipping");
         owner.save("Replacement plan", "");
         writer.select("shipping");
-        let rejected = writer.call("document_update", delayed);
-        assert_eq!(rejected["isError"], true, "{rejected}");
+        for tool in ["document_update", "document_append"] {
+            let rejected = writer.call(tool, delayed.clone());
+            assert_eq!(rejected["isError"], true, "{rejected}");
+        }
         assert!(writer.document(REPORT)["overview"].is_null());
     }
     writer.save_document(REPORT, "Fresh", "Current report");
@@ -741,6 +868,16 @@ fn named_tasks_remain_available_when_the_default_changes() {
     let plan = client.content("plan_read", json!({"name":"default"}));
     assert_eq!(plan["overview"], "default");
     assert_eq!(client.content("plan_update", plan)["revision"], 2);
+
+    let mut unnamed = client.save_document(REPORT, "Default", "First");
+    assert!(unnamed.get("name").is_none());
+    client.select("other");
+    client.save_document(REPORT, "Other", "Second");
+    unnamed["details"] = json!("Late");
+    assert_eq!(client.call("document_append", unnamed)["isError"], true);
+    client.content("document_append", json!({"key":REPORT,"details":"Third"}));
+    assert_eq!(client.document(REPORT)["details"], "Second\n\nThird");
+
     git(&dir, &["switch", "-c", "trunk--layout"]);
     let parent = client.content("plan_parent", json!({}));
     assert_eq!(parent["choices"]["plans"][0]["name"], "default");

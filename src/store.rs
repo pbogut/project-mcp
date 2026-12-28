@@ -369,6 +369,21 @@ pub fn snapshot(
     })
 }
 
+fn task_name(
+    db: &Connection,
+    checkout: &Checkout,
+    session: Option<&str>,
+    name: Option<&str>,
+) -> Result<Option<String>> {
+    let name = match name {
+        Some(name) => Some(name.to_owned()),
+        None => selected(db, checkout, session)?
+            .filter(|s| s != DEFAULT || checkout.requires_name(&checkout.branch)),
+    };
+    check_name(db, checkout, &checkout.branch, name.as_deref())?;
+    Ok(name)
+}
+
 fn with_task<T>(
     db: &mut Connection,
     checkout: &Checkout,
@@ -377,12 +392,8 @@ fn with_task<T>(
     read: impl FnOnce(&Connection, Option<&str>) -> Result<T>,
 ) -> Result<T> {
     let tx = db.transaction()?;
-    let selection = selected(&tx, checkout, session)?;
-    let selection = selection
-        .as_deref()
-        .filter(|s| *s != DEFAULT || checkout.requires_name(&checkout.branch));
-    let name = name.or(selection);
-    check_name(&tx, checkout, &checkout.branch, name)?;
+    let name = task_name(&tx, checkout, session, name)?;
+    let name = name.as_deref();
     let known: bool = tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM plan_worktrees WHERE remote_url=?1 AND branch=?2 AND name=?3 AND root=?4)",
         params![checkout.remote, checkout.branch, name.unwrap_or(DEFAULT), checkout.root],

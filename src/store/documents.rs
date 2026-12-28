@@ -1,12 +1,12 @@
 use anyhow::{Result, ensure};
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use super::{Checkout, DEFAULT};
 
 // A viewer must distinguish a recreated task from a new edit to the old one.
-// Only the CLI needs this marker. Keep it out of MCP reads and update inputs.
+// The CLI sees this marker. MCP clients use the document revision instead.
 #[derive(Serialize)]
 pub struct View<T> {
     pub archive_revision: i64,
@@ -167,12 +167,100 @@ pub fn update(
         input.revision == doc.revision,
         "Revision conflict. Call document_read and reconcile changes before retrying."
     );
-    doc.revision += 1;
     doc.overview = Some(input.overview);
+    save(tx, checkout, session, doc, input.details)
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Append {
+    /// Pin the expected checkout and task when known. Defaults to the current origin.
+    pub remote: Option<String>,
+    /// Defaults to the current branch.
+    pub branch: Option<String>,
+    /// Omit all three identity fields to use the selected task. With remote or
+    /// branch supplied, an omitted name identifies the unnamed task.
+    pub name: Option<String>,
+    pub key: String,
+    /// Any known revision of this document in the current task. Required after archival.
+    #[serde(default)]
+    pub revision: i64,
+    /// Required for creation only. Existing overviews are preserved.
+    pub overview: Option<String>,
+    /// New Markdown only. The server separates entries with a blank line.
+    pub details: String,
+}
+
+pub fn append(
+    db: &mut Connection,
+    checkout: &Checkout,
+    session: Option<&str>,
+    input: Append,
+) -> Result<Document> {
+    check_key(&input.key)?;
+    ensure!(
+        !input.details.trim().is_empty(),
+        "Provide Markdown to append."
+    );
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let name = if input.remote.is_none() && input.branch.is_none() && input.name.is_none() {
+        super::task_name(&tx, checkout, session, None)?
+    } else {
+        // An unnamed document response pins the unnamed task even if selection changed.
+        super::check_write(
+            &tx,
+            checkout,
+            session,
+            input.remote.as_deref().unwrap_or(&checkout.remote),
+            input.branch.as_deref().unwrap_or(&checkout.branch),
+            input.name.as_deref(),
+        )?;
+        input.name
+    };
+    let view = lookup(&tx, checkout, name.as_deref(), &input.key, None, true)?;
+    let mut doc = view.data;
+    // Concurrent appends can share a base revision, but an archived task cannot.
+    ensure!(
+        (view.archive_revision..=doc.revision).contains(&input.revision),
+        "Revision outside this task. Confirm the task and call document_read without details."
+    );
+    if doc.overview.is_none() {
+        super::check_overview(input.overview.as_deref())?;
+        doc.overview = input.overview;
+    }
+    let mut details = doc.details.take().unwrap_or_default();
+    if !details.is_empty() {
+        // Count existing LF and CRLF breaks on both sides without trimming Markdown.
+        let newline = |c: &u8| matches!(c, b'\r' | b'\n');
+        let breaks = details
+            .bytes()
+            .rev()
+            .take_while(newline)
+            .chain(input.details.bytes().take_while(newline))
+            .filter(|&c| c == b'\n')
+            .take(2)
+            .count();
+        for _ in breaks..2 {
+            details.push('\n');
+        }
+    }
+    details.push_str(&input.details);
+    save(tx, checkout, session, doc, details)
+}
+
+fn save(
+    tx: Transaction<'_>,
+    checkout: &Checkout,
+    session: Option<&str>,
+    mut doc: Document,
+    details: String,
+) -> Result<Document> {
+    let name = doc.name.as_deref();
+    doc.revision += 1;
     tx.execute(
         "INSERT INTO document_revisions (remote_url, branch, name, key, revision, overview, details)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-        params![doc.remote, doc.branch, name.unwrap_or(DEFAULT), doc.key, doc.revision, doc.overview, input.details],
+        params![doc.remote, doc.branch, name.unwrap_or(DEFAULT), doc.key, doc.revision, doc.overview, details],
     )?;
     super::remember_task(&tx, checkout, session, name)?;
     tx.commit()?;
