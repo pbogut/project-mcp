@@ -13,6 +13,14 @@ export type DocumentIndex = { task: string; branch: string; name?: string; docum
 export type DocumentSelection = { task: string; key: string; revision: number }
 export type ReadDocumentInput = DocumentSelection & { sessionID: string }
 
+// JSON text preserves numbers that cannot round-trip through a JS number.
+export type ConfigEntry = { key: string; json: string }
+export type ConfigSnapshot = { remote: string; entries: ConfigEntry[] }
+export type ConfigChange = { key: string; remote?: string } & (
+  | { action: "set"; value: string }
+  | { action: "unset" }
+)
+
 const documentRevisionProperties = {
   key: { type: "string" },
   revision: { type: "integer", minimum: 1 },
@@ -21,6 +29,57 @@ const documentRevisionProperties = {
 export const PlanRpc = Rpc.define({
   id: "project-mcp",
   methods: {
+    readConfig: {
+      input: {
+        type: "object",
+        properties: { sessionID: { type: "string" } },
+        required: ["sessionID"],
+        additionalProperties: false,
+      },
+      output: {
+        type: "object",
+        properties: {
+          config: {
+            type: "object",
+            properties: {
+              remote: { type: "string" },
+              entries: {
+                type: "array",
+                items: {
+                  type: "object",
+                  properties: { key: { type: "string" }, json: { type: "string" } },
+                  required: ["key", "json"],
+                  additionalProperties: false,
+                },
+              },
+            },
+            required: ["remote", "entries"],
+            additionalProperties: false,
+          },
+        },
+        additionalProperties: false,
+      },
+    },
+    writeConfig: {
+      input: {
+        type: "object",
+        properties: {
+          sessionID: { type: "string" },
+          action: { type: "string", enum: ["set", "unset"] },
+          key: { type: "string" },
+          value: { type: "string" },
+          remote: { type: "string" },
+        },
+        required: ["sessionID", "action", "key"],
+        additionalProperties: false,
+      },
+      output: {
+        type: "object",
+        properties: { saved: { type: "boolean" }, error: { type: "string" } },
+        required: ["saved"],
+        additionalProperties: false,
+      },
+    },
     read: {
       input: {
         type: "object",
@@ -95,6 +154,7 @@ export const PlanRpc = Rpc.define({
     },
   },
   events: {
+    configUpdated: { schema: { type: "object", additionalProperties: false } },
     updated: { schema: { type: "object", additionalProperties: false } },
     documentsUpdated: { schema: { type: "object", additionalProperties: false } },
   },

@@ -1,5 +1,5 @@
 import type { Plugin } from "@opencode/plugin/tui"
-import { PlanRpc, type BranchPlan, type DocumentIndex, type DocumentSelection } from "./rpc"
+import { PlanRpc, type BranchPlan, type ConfigSnapshot, type DocumentIndex, type DocumentSelection } from "./rpc"
 
 const previewLimit = 110
 
@@ -23,7 +23,7 @@ export function watchPlan(
   show: (plan: PlanState) => void,
 ) {
   const rpc = ctx.client.rpc(PlanRpc)
-  return watchTask(ctx, sessionID, directory, show, async () => {
+  return watch(ctx, sessionID, directory, show, ["updated"], async () => {
     const result = await rpc.read({ sessionID, details }, { location: { directory } })
     return (result as { plan?: BranchPlan }).plan
   })
@@ -36,10 +36,23 @@ export function watchDocuments(
   show: (index: ReadState<DocumentIndex>) => void,
 ) {
   const rpc = ctx.client.rpc(PlanRpc)
-  return watchTask(ctx, sessionID, directory, show, async () => {
+  return watch(ctx, sessionID, directory, show, ["updated", "documentsUpdated"], async () => {
     const result = await rpc.listDocuments({ sessionID }, { location: { directory } })
     return (result as { index?: DocumentIndex }).index
-  }, { documents: true })
+  })
+}
+
+export function watchConfig(
+  ctx: Plugin.Context,
+  sessionID: string,
+  directory: string,
+  show: (config: ReadState<ConfigSnapshot>) => void,
+) {
+  const rpc = ctx.client.rpc(PlanRpc)
+  return watch(ctx, sessionID, directory, show, ["configUpdated"], async () => {
+    const result = await rpc.readConfig({ sessionID }, { location: { directory } })
+    return (result as { config?: ConfigSnapshot }).config
+  })
 }
 
 export async function readDocument(
@@ -53,13 +66,13 @@ export async function readDocument(
   return (result as { details?: string } | undefined)?.details
 }
 
-function watchTask<T>(
+function watch<T>(
   ctx: Plugin.Context,
   sessionID: string,
   directory: string,
   show: (value: ReadState<T>) => void,
+  events: ("updated" | "documentsUpdated" | "configUpdated")[],
   read: () => Promise<T | undefined>,
-  { documents = false } = {},
 ) {
   const rpc = ctx.client.rpc(PlanRpc)
   // An old response must not restore a preview after a branch change or unmount.
@@ -71,8 +84,7 @@ function watchTask<T>(
   }
 
   // Sessions in different subdirectories can share a plan. Always re-read our own checkout.
-  const stopUpdates = rpc.events.on("updated", refresh)
-  const stopDocuments = documents && rpc.events.on("documentsUpdated", refresh)
+  const stops = events.map((name) => rpc.events.on(name, refresh))
   const stopChanges = ctx.data.listen(({ details: event }) => {
     switch (event.type) {
       case "session.agent.selected":
@@ -96,8 +108,7 @@ function watchTask<T>(
   void refresh()
   return () => {
     request++
-    stopUpdates()
-    if (stopDocuments) stopDocuments()
+    for (const stop of stops) stop()
     stopChanges()
     clearInterval(timer)
   }

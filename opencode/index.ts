@@ -3,7 +3,7 @@ import { createHash } from "node:crypto"
 import { promisify } from "node:util"
 import { Plugin } from "@opencode/plugin"
 import type { SessionStep } from "@opencode/plugin/promise/session"
-import { PlanRpc, type BranchPlan, type DocumentSummary, type ReadDocumentInput } from "./rpc"
+import { PlanRpc, type BranchPlan, type ConfigChange, type DocumentSummary, type ReadDocumentInput } from "./rpc"
 
 const run = promisify(execFile)
 
@@ -11,32 +11,42 @@ type Snapshot = BranchPlan & {
   documents?: DocumentSummary[]
 }
 
-const automaticReads = ["project_plan_read", "project_document_list", "project_document_read"] as const
+const automaticReads = ["project_plan_read", "project_document_list", "project_document_read", "project_config_get"] as const
 type AutomaticRead = typeof automaticReads[number]
+type Action = AutomaticRead | "project_config_set" | "project_config_unset"
 
-async function reader(ctx: Plugin.Context, sessionID: string, action: AutomaticRead) {
+async function access(ctx: Plugin.Context, sessionID: string, action: Action) {
   const { location, agent } = await ctx.session.get({ sessionID })
   if (location.directory !== ctx.location.directory) return
   const servers = await ctx.mcp.list({ location })
   const status = servers.data.find((s) => s.name === "project")?.status.status
   if (status !== "connected" && status !== "pending") return
-  const check = (action: AutomaticRead) => ctx.permission.assert({
+  const check = (action: Action) => ctx.permission.assert({
     sessionID,
     agent,
     action,
     resources: ["*"],
-    metadata: { planMcpAutomatic: true },
+    metadata: automaticReads.some((read) => read === action) ? { planMcpAutomatic: true } : {},
   })
   await check(action)
+  const options = { cwd: location.directory, timeout: 2000, maxBuffer: 16 * 1024 * 1024 }
   return {
     check,
     async read(command: string, args: string[]) {
-      const { stdout } = await run("project-mcp", [command, "--session-id", sessionID, ...args], {
-        cwd: location.directory,
-        timeout: 2000,
-        maxBuffer: 16 * 1024 * 1024,
-      })
+      const session = command === "config" ? [] : ["--session-id", sessionID]
+      const { stdout } = await run("project-mcp", [command, ...session, ...args], options)
       return JSON.parse(stdout)
+    },
+    async write(change: ConfigChange) {
+      const args = ["config"]
+      if (change.remote !== undefined) args.push(`--origin=${change.remote}`)
+      args.push(change.action)
+      if (change.action === "set") args.push("--stdin")
+      args.push("--", change.key)
+      const pending = run("project-mcp", args, { ...options, timeout: 7000 })
+      // The CLI can exit before reading stdin if the origin changed.
+      pending.child.stdin?.on("error", () => {}).end(change.action === "set" ? change.value : undefined)
+      await pending
     },
   }
 }
@@ -46,7 +56,7 @@ async function readPlan(
   sessionID: string,
   { details = false, documents = false } = {},
 ): Promise<Snapshot | undefined> {
-  const cli = await reader(ctx, sessionID, "project_plan_read")
+  const cli = await access(ctx, sessionID, "project_plan_read")
   if (!cli) return
   const includeIndex = documents && await cli.check("project_document_list").then(() => true, () => false)
   const args = []
@@ -81,7 +91,7 @@ function taskID({ remote, branch, name, archive_revision }: {
 }
 
 async function listDocuments(ctx: Plugin.Context, sessionID: string) {
-  const cli = await reader(ctx, sessionID, "project_document_list")
+  const cli = await access(ctx, sessionID, "project_document_list")
   if (!cli) return {}
   const index = await cli.read("documents", [])
   const { branch, name } = index
@@ -91,7 +101,7 @@ async function listDocuments(ctx: Plugin.Context, sessionID: string) {
 
 async function readDocument(ctx: Plugin.Context, input: ReadDocumentInput) {
   const { sessionID, task, key, revision } = input
-  const cli = await reader(ctx, sessionID, "project_document_read")
+  const cli = await access(ctx, sessionID, "project_document_read")
   if (!cli) return {}
   const doc = await cli.read("documents", [`--key=${key}`, "--revision", String(revision)])
   if (taskID(doc) !== task || doc.key !== key || doc.revision !== revision || typeof doc.details !== "string") return {}
@@ -141,6 +151,37 @@ export default Plugin.define({
     await ctx.session.hook("experimental.step", (step) => restore(ctx, step).catch(() => {}))
 
     const rpc = await ctx.rpc.register(PlanRpc, {
+      async readConfig(input) {
+        const { sessionID } = input as { sessionID: string }
+        try {
+          const cli = await access(ctx, sessionID, "project_config_get")
+          if (!cli) return {}
+          return { config: await cli.read("config", ["--entries"]) }
+        } catch {
+          // A denied refresh or a missing origin is an unavailable panel.
+          return {}
+        }
+      },
+      async writeConfig(input): Promise<{ saved: boolean; error?: string }> {
+        const change = input as ConfigChange & { sessionID: string }
+        if (change.action === "set" && typeof change.value !== "string") {
+          return { saved: false, error: "Missing value." }
+        }
+        const action = change.action === "set" ? "project_config_set" : "project_config_unset"
+        const cli = await access(ctx, change.sessionID, action).catch(() => undefined)
+        if (!cli) return { saved: false, error: "Project config unavailable or access denied." }
+        try {
+          await cli.write(change)
+        } catch (error) {
+          // Avoid returning command lines, paths or values to the UI.
+          const stderr = (error as { stderr?: string }).stderr
+          if (stderr?.includes("Invalid JSON")) return { saved: false, error: "Invalid JSON. Check your syntax." }
+          if (stderr?.includes("Repository changed")) return { saved: false, error: "Repository changed. Reopen project config." }
+          return { saved: false, error: "Could not save project config. Check the key and repository." }
+        }
+        await rpc.events.emit("configUpdated", {}).catch(() => {})
+        return { saved: true }
+      },
       async read(input) {
         const { sessionID, details } = input as { sessionID: string; details?: boolean }
         const plan = await readPlan(ctx, sessionID, { details }).catch(() => undefined)
@@ -160,6 +201,9 @@ export default Plugin.define({
       }
       if (event.tool === "project_document_update") {
         await rpc.events.emit("documentsUpdated", {}).catch(() => {})
+      }
+      if (["project_config_set", "project_config_unset"].includes(event.tool)) {
+        await rpc.events.emit("configUpdated", {}).catch(() => {})
       }
     })
   },

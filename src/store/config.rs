@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use anyhow::Result;
 use rusqlite::{Connection, OptionalExtension, params};
 use schemars::JsonSchema;
@@ -26,6 +28,17 @@ pub struct Setting {
     /// Omitted for an unset key. A stored JSON null is returned as null.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub value: Option<Value>,
+}
+
+pub fn list(db: &Connection, remote: &str) -> Result<BTreeMap<String, Value>> {
+    let mut query = db.prepare("SELECT key, value FROM project_config WHERE remote_url=?1")?;
+    let mut rows = query.query([remote])?;
+    let mut values = BTreeMap::new();
+    while let Some(row) = rows.next()? {
+        let json: String = row.get(1)?;
+        values.insert(row.get(0)?, serde_json::from_str(&json)?);
+    }
+    Ok(values)
 }
 
 pub fn get(db: &Connection, remote: &str, key: String) -> Result<Setting> {

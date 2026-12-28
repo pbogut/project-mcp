@@ -1,12 +1,12 @@
 import { afterAll, beforeAll, expect, mock, test } from "bun:test"
-import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { delimiter, join } from "node:path"
 import type { Plugin } from "@opencode/plugin"
 import type { PermissionEvaluation } from "@opencode/plugin/promise/permission"
 import type { SessionStep } from "@opencode/plugin/promise/session"
 import plugin from "./index"
-import type { DocumentIndex, ReadDocumentInput } from "./rpc"
+import type { ConfigChange, ConfigSnapshot, DocumentIndex, ReadDocumentInput } from "./rpc"
 
 const directory = mkdtempSync(join(tmpdir(), "plan test "))
 const path = process.env.PATH
@@ -17,6 +17,10 @@ beforeAll(() => {
   const command = join(directory, "project-mcp")
   writeFileSync(command, `#!/bin/sh
 case "$*" in
+  "config --entries") cat ./config.json ;;
+  "config --origin=repo set --stdin -- -a b") cat > ./value ;;
+  "config unset -- x") echo unset > ./value ;;
+  "config set --stdin -- invalid") echo 'Error: Invalid JSON' >&2; exit 1 ;;
   "read --session-id ses_test") cat ./result.json ;;
   "read --session-id ses_test --documents") cat ./index.json ;;
   "read --session-id ses_test --details") cat ./details.json ;;
@@ -43,6 +47,8 @@ async function setup(status = "connected") {
   let step!: (event: SessionStep) => Promise<void>
   let evaluate!: (event: PermissionEvaluation) => void
   let rpc!: {
+    readConfig: (input: { sessionID: string }) => Promise<{ config?: ConfigSnapshot }>
+    writeConfig: (input: ConfigChange & { sessionID: string }) => Promise<{ saved: boolean; error?: string }>
     read: (input: { sessionID: string; details?: boolean }) => Promise<unknown>
     listDocuments: (input: { sessionID: string }) => Promise<{ index?: DocumentIndex }>
     readDocument: (input: ReadDocumentInput) => Promise<{ details?: string }>
@@ -92,6 +98,57 @@ async function setup(status = "connected") {
   }
   return { history, assertPermission, runStep, evaluate, ...rpc, afterTool, emit, location: ctx.location }
 }
+
+test("config uses the session directory, checks each permission and refreshes without exposing values", async () => {
+  const { readConfig, writeConfig, assertPermission, emit, location, afterTool } = await setup()
+  const sessionID = "ses_test"
+  const config = { remote: "repo", entries: [{ key: "-a b", json: "184467440737095516161" }] }
+  writeFileSync(join(directory, "config.json"), JSON.stringify(config))
+  expect(await readConfig({ sessionID })).toEqual({ config })
+  expect(assertPermission.mock.calls.at(-1)?.[0].action).toBe("project_config_get")
+  const value = '{"x":"$PATH", "n":184467440737095516161}'
+  const change = { sessionID, action: "set", remote: "repo", key: "-a b", value } as const
+  expect(await writeConfig(change)).toEqual({ saved: true })
+  expect(readFileSync(join(directory, "value"), "utf8")).toBe(value)
+  expect(assertPermission.mock.calls.at(-1)?.[0].action).toBe("project_config_set")
+  expect(assertPermission.mock.calls.at(-1)?.[0].metadata).toEqual({})
+  expect(emit).toHaveBeenCalledWith("configUpdated", {})
+  const unset = { sessionID, action: "unset", key: "x" } as const
+  expect(await writeConfig(unset)).toEqual({ saved: true })
+  expect(assertPermission.mock.calls.at(-1)?.[0].action).toBe("project_config_unset")
+  expect(readFileSync(join(directory, "value"), "utf8")).toBe("unset\n")
+  emit.mockClear()
+  assertPermission.mockRejectedValueOnce(new Error("denied"))
+  expect((await writeConfig(change)).saved).toBe(false)
+  expect((await writeConfig({ sessionID, action: "set", key: "invalid", value: "{" })).error).toContain("Invalid JSON")
+  location.directory = "/other"
+  expect(await readConfig({ sessionID })).toEqual({})
+  expect((await writeConfig(change)).saved).toBe(false)
+  expect(readFileSync(join(directory, "value"), "utf8")).toBe("unset\n")
+  expect(emit).not.toHaveBeenCalled()
+  for (const tool of ["project_config_set", "project_config_unset"]) {
+    await afterTool({ tool, status: "completed" })
+    expect(emit).toHaveBeenCalledWith("configUpdated", {})
+    emit.mockClear()
+  }
+})
+
+test("config refresh never asks for permission, while explicit writes can prompt", async () => {
+  const { readConfig, writeConfig, assertPermission, evaluate, emit } = await setup()
+  const effects: string[] = []
+  assertPermission.mockImplementation(async (input) => {
+    const request: PermissionEvaluation = { ...input, effect: "ask" }
+    evaluate(request)
+    effects.push(request.effect)
+    throw new Error("denied")
+  })
+  const sessionID = "ses_test"
+  expect(await readConfig({ sessionID })).toEqual({})
+  expect((await writeConfig({ sessionID, action: "set", key: "a", value: "false" })).saved).toBe(false)
+  expect((await writeConfig({ sessionID, action: "unset", key: "a" })).saved).toBe(false)
+  expect(effects).toEqual(["deny", "ask", "ask"])
+  expect(emit).not.toHaveBeenCalled()
+})
 
 test("the viewer lists all summaries and reads only the selected task, key and revision", async () => {
   const { listDocuments, readDocument, assertPermission, location } = await setup()

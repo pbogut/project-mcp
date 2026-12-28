@@ -1,13 +1,15 @@
 import { expect, mock, test } from "bun:test"
 import type { Plugin } from "@opencode/plugin/tui"
-import type { KeymapLayer, PanelInput, SlotClaim } from "@opencode/plugin/tui/context"
+import type { DialogPromptOptions, KeymapCommand, KeymapLayer, PanelInput, SlotClaim } from "@opencode/plugin/tui/context"
+import { RGBA } from "@opentui/core"
 import { ensureSolidTransformPlugin } from "@opentui/solid/bun-plugin"
-import type { DocumentIndex } from "./rpc"
+import type { ConfigSnapshot, DocumentIndex } from "./rpc"
 
 ensureSolidTransformPlugin()
 const { testRender } = await import("@opentui/solid")
 const { PluginContextProvider } = await import("@opencode/plugin/tui")
 const { default: plugin } = await import("./tui")
+const { configCommand } = await import("./config")
 
 const index = {
   branch: "checkout", task: "task-id",
@@ -18,36 +20,55 @@ const index = {
   ],
 }
 
-async function viewer() {
+async function viewer(command = "documents") {
   let render!: SlotClaim<"session.panel">["render"]
   let refresh!: () => Promise<void>
   let layer!: KeymapLayer
+  let slash!: KeymapCommand
+  const prompt = mock(async (_options: DialogPromptOptions): Promise<string | undefined> => undefined)
+  const confirm = mock(async () => false)
+  const toast = mock(() => {})
+  const config: ConfigSnapshot = { remote: "repo", entries: [] }
   const first = Promise.withResolvers<{ index: DocumentIndex }>()
   const rpc = {
     events: {
       on(name: string, handler: typeof refresh) {
-        if (name === "documentsUpdated") refresh = handler
+        if (name === (command === "documents" ? "documentsUpdated" : "configUpdated")) refresh = handler
         return () => {}
       },
     },
     listDocuments: mock(async () => ({ index: structuredClone(index) })).mockReturnValueOnce(first.promise),
     readDocument: mock(async () => ({ details: "## Findings" })),
+    readConfig: mock(async (): Promise<{ config?: ConfigSnapshot }> => ({ config: structuredClone(config) })),
+    writeConfig: mock(async () => ({ saved: true })),
   }
   const panel: PanelInput = {
     name: "", sessionID: "ses_test", width: 70, presentation: "panel", focused: true,
-    close() {}, focus() {}, toggleFullscreen() {},
+    close: mock(() => {}), focus() {}, toggleFullscreen: mock(() => {}),
   }
+  const color = RGBA.fromHex("#bbbbbb")
   const ctx = {
     client: { rpc: () => rpc },
     data: { listen: () => () => {}, session: { get: () => ({ location: { directory: "/checkout" } }) } },
-    theme: { text: { feedback: { success: {} } }, markdown: {} },
+    theme: {
+      text: { feedback: { success: {} } }, markdown: {},
+      syntax: { punctuation: color, keyword: color, string: color, number: color, variable: color },
+      background: { raised: { high: RGBA.fromHex("#292929") } },
+    },
     keymap: {
       layer(fn: () => KeymapLayer) {
         layer = fn()
-        layer.commands?.find((c) => c.slash?.name === "documents")?.run()
+        const found = layer.commands?.find((c) => c.slash?.name === command)
+        if (found) {
+          slash = found
+          found.run()
+        }
       },
     },
     ui: {
+      dialog: { prompt, confirm },
+      toast: { show: toast },
+      router: { current: () => ({ type: "session", sessionID: panel.sessionID }) },
       panel: { open: (name: string) => Object.assign(panel, { name }) },
       slot(claim: SlotClaim) {
         if (claim.append === "session.panel") render = claim.render
@@ -62,9 +83,127 @@ async function viewer() {
   }), { width: panel.width, height: 18 })
   Object.assign(ctx, { renderer: ui.renderer })
   await ui.flush()
-  const down = () => layer.commands?.find((c) => c.bind === "down")?.run()
-  return { ui, load: () => first.resolve({ index }), refresh, rpc, down }
+  const press = (key: string) => layer.commands?.find((c) => c.bind === key)?.run()
+  return { ui, load: () => first.resolve({ index }), refresh, rpc, down: () => press("down"),
+    press, config, slash, prompt, confirm, toast, panel }
 }
+
+test("project-config consumes home prompt input locally without opening a panel or writing", async () => {
+  const show = mock(() => {})
+  const command = configCommand({
+    ui: { router: { current: () => ({ type: "home" }) }, toast: { show } },
+  } as unknown as Plugin.Context)
+  expect(command.enabled).toBeUndefined()
+  await command.run()
+  await command.run("set a value")
+  expect(show).toHaveBeenCalledTimes(2)
+  expect(show).toHaveBeenLastCalledWith({ variant: "info", message: "Open a session to use /project-config." })
+})
+
+test("project-config accepts direct set and unset, preserving raw input and quoted keys", async () => {
+  const { ui, slash, rpc, toast } = await viewer("project-config")
+  try {
+    expect(slash.slash?.arguments).toBe(true)
+    const location = { location: { directory: "/checkout" } }
+    const value = '{"x": [184467440737095516161, "a b"]}'
+    await slash.run(`set "a b" ${value}`)
+    expect(rpc.writeConfig).toHaveBeenLastCalledWith({ sessionID: "ses_test", action: "set", key: "a b", value }, location)
+    await slash.run("set a.b plain text")
+    expect(rpc.writeConfig).toHaveBeenLastCalledWith({ sessionID: "ses_test", action: "set", key: "a.b", value: "plain text" }, location)
+    await slash.run("unset a.b")
+    expect(rpc.writeConfig).toHaveBeenLastCalledWith({ sessionID: "ses_test", action: "unset", key: "a.b" }, location)
+    for (const bad of ["set a", "unset a extra", "set", "unknown"]) await slash.run(bad)
+    expect(rpc.writeConfig).toHaveBeenCalledTimes(3)
+    expect(toast).toHaveBeenLastCalledWith(expect.objectContaining({ variant: "error" }))
+  } finally {
+    await ui.dispose()
+  }
+})
+
+test("project config keeps the selection and scroll position across refreshes", async () => {
+  const { ui, config, press, prompt, refresh } = await viewer("project-config")
+  try {
+    config.entries = Array.from({ length: 30 }, (_, i) => ({ key: `key-${i}`, json: String(i) }))
+    await refresh()
+    await ui.waitForFrame((frame) => frame.includes('"key-0": 0'))
+    for (let i = 0; i < 20; i++) await press("down")
+    await ui.waitForFrame((frame) => frame.includes('"key-20": 20'))
+    for (let i = 0; i < 5; i++) await press("k")
+    await ui.flush()
+    const scrolled = ui.captureCharFrame()
+    expect(scrolled).not.toContain('"key-20": 20')
+    await refresh()
+    await ui.flush()
+    expect(ui.captureCharFrame()).toBe(scrolled)
+    config.entries.shift()
+    await refresh()
+    await ui.waitForFrame((frame) => frame.includes('"key-20": 20'))
+    await press("e")
+    expect(prompt.mock.calls.at(-1)?.[0].value).toBe("20")
+  } finally {
+    await ui.dispose()
+  }
+})
+
+test("project config renders JSON and supports adding, editing and confirming deletion", async () => {
+  const { ui, config, press, prompt, confirm, rpc, refresh, panel } = await viewer("project-config")
+  try {
+    await ui.waitForFrame((frame) => frame.includes("{}"))
+    const location = { location: { directory: "/checkout" } }
+    const scope = { sessionID: "ses_test", remote: "repo" }
+    expect(rpc.readConfig).toHaveBeenCalledWith({ sessionID: "ses_test" }, location)
+    prompt.mockResolvedValueOnce("a.b").mockResolvedValueOnce("null")
+    await press("a")
+    expect(rpc.writeConfig).toHaveBeenCalledWith({ ...scope, action: "set", key: "a.b", value: "null" }, location)
+    config.entries = [{ key: "a.b", json: "null" }, { key: "x", json: "[\n  184467440737095516161\n]" }]
+    await refresh()
+    const frame = await ui.waitForFrame((frame) => frame.includes('"a.b": null,'))
+    expect(frame).toContain('"x": [')
+    expect(frame).toContain("184467440737095516161")
+    await press("down")
+    prompt.mockResolvedValueOnce("plain text")
+    await press("e")
+    expect(prompt.mock.calls.at(-1)?.[0].value).toBe("[184467440737095516161]")
+    expect(rpc.writeConfig).toHaveBeenLastCalledWith({ ...scope, action: "set", key: "x", value: "plain text" }, location)
+    await press("d")
+    expect(rpc.writeConfig).toHaveBeenCalledTimes(2)
+    confirm.mockResolvedValueOnce(true)
+    await press("d")
+    expect(rpc.writeConfig).toHaveBeenLastCalledWith({ ...scope, action: "unset", key: "x" }, location)
+    config.entries.pop()
+    await refresh()
+    await ui.waitForFrame((frame) => frame.includes('"a.b": null') && !frame.includes('"x"'))
+    await press("f")
+    await press("q")
+    expect(panel.toggleFullscreen).toHaveBeenCalled()
+    expect(panel.close).toHaveBeenCalled()
+  } finally {
+    await ui.dispose()
+  }
+})
+
+test("a stale editor cannot write into another origin and unavailable reads clear the panel", async () => {
+  const { ui, config, press, prompt, rpc, refresh } = await viewer("project-config")
+  try {
+    config.entries = [{ key: "a", json: "true" }]
+    await refresh()
+    await ui.waitForFrame((frame) => frame.includes('"a": true'))
+    prompt.mockImplementationOnce(async () => {
+      config.remote = "other"
+      await refresh()
+      return "false"
+    })
+    await press("e")
+    rpc.readConfig.mockRejectedValueOnce(new Error("denied"))
+    await refresh()
+    const frame = await ui.waitForFrame((frame) => frame.includes("Project config unavailable."))
+    expect(frame).not.toContain('"a": true')
+    await press("a")
+    expect(rpc.writeConfig).not.toHaveBeenCalled()
+  } finally {
+    await ui.dispose()
+  }
+})
 
 test("search during loading matches the displayed summary and opens the listed revision", async () => {
   const { ui, load, rpc } = await viewer()

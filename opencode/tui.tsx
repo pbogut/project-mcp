@@ -4,6 +4,7 @@ import { SyntaxStyle, type ScrollBoxRenderable } from "@opentui/core"
 import { createEffect, createMemo, createSignal, For, on, onCleanup, Show } from "solid-js"
 import { preview, readDocument, watchDocuments, watchPlan, type PlanState, type ReadState } from "./plan"
 import type { DocumentIndex } from "./rpc"
+import { configCommand, ConfigPanel, configPanelName } from "./config"
 
 const panelName = "project-mcp.plan"
 const documentsPanel = "project-mcp.documents"
@@ -273,6 +274,7 @@ export default Plugin.define({
       commands: [
         command(panelName, "plan", "Show branch plan"),
         command(documentsPanel, "documents", "Show task documents"),
+        configCommand(ctx),
       ],
     }))
     const sidebar = ctx.ui.slot({
@@ -288,6 +290,9 @@ export default Plugin.define({
           </Show>
           <Show when={input.name === documentsPanel}>
             <DocumentsPanel panel={input} />
+          </Show>
+          <Show when={input.name === configPanelName}>
+            <ConfigPanel panel={input} />
           </Show>
         </>
       ),

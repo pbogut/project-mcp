@@ -147,6 +147,89 @@ impl Drop for Client {
 const REPORT: &str = "implementation-report";
 
 #[test]
+fn cli_config_shares_json_with_mcp_and_guards_panel_writes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = repo(tmp.path(), "shop");
+    git(&dir, &["switch", "-c", "main"]);
+    let cli = |args: &[&str]| {
+        command(tmp.path())
+            .current_dir(&dir)
+            .arg("config")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let read = |args: &[&str]| -> Value {
+        let out = cli(args);
+        assert!(out.status.success(), "{out:?}");
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+    assert_eq!(read(&[]), json!({}));
+    let mut mcp = Client::start(tmp.path(), &dir);
+    mcp.content("config_set", json!({"key":"a.b", "value":null}));
+    for (key, text, expected) in [
+        ("a", "plain text", json!("plain text")),
+        ("b", "\"false\"", json!("false")),
+        ("c", "-42", json!(-42)),
+        ("d", r#"{"x":[1, true]}"#, json!({"x":[1,true]})),
+    ] {
+        assert!(cli(&["set", key, text]).status.success());
+        assert_eq!(
+            mcp.content("config_get", json!({"key":key}))["value"],
+            expected
+        );
+    }
+    assert_eq!(
+        read(&[]),
+        json!({"a":"plain text","a.b":null,"b":"false","c":-42,"d":{"x":[1,true]}})
+    );
+    for args in [&["set", "a", "{"][..], &["set", "a"], &["unset", " bad"]] {
+        assert!(!cli(args).status.success());
+    }
+    let snapshot = read(&["--entries"]);
+    assert_eq!(
+        snapshot["entries"][0],
+        json!({"key":"a", "json":"\"plain text\""})
+    );
+    let origin = format!("--origin={}", snapshot["remote"].as_str().unwrap());
+    let mut child = command(tmp.path())
+        .current_dir(&dir)
+        .args([
+            "config",
+            &origin,
+            "set",
+            "--stdin",
+            "--",
+            "-key with spaces",
+        ])
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let number = "184467440737095516161";
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(number.as_bytes())
+        .unwrap();
+    assert!(child.wait().unwrap().success());
+    assert_eq!(read(&["--entries"])["entries"][0]["json"], number);
+    assert!(
+        cli(&[&origin, "unset", "--", "-key with spaces"])
+            .status
+            .success()
+    );
+    assert_eq!(read(&["--entries"]), snapshot);
+    git(
+        &dir,
+        &["remote", "set-url", "origin", "git@example.test:other.git"],
+    );
+    assert!(!cli(&[&origin, "set", "a", "other"]).status.success());
+    assert!(!cli(&[&origin, "unset", "a"]).status.success());
+    assert_eq!(read(&[]), json!({}));
+}
+
+#[test]
 fn settings_follow_origin_across_worktrees_and_clones_without_selecting_a_task() {
     let tmp = tempfile::tempdir().unwrap();
     let state = tmp.path();

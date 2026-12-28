@@ -47,6 +47,38 @@ server defines no keys or defaults. JSON `null` is a stored value. The last
 write to a key wins. The plugin never adds settings to the conversation
 automatically. Keep secrets out of settings.
 
+Run `project-mcp config` to print the repository's settings as a JSON
+object. An empty config prints `{}`. Use `project-mcp config set <key> <value>`
+or `project-mcp config unset <key>` to change one entry. Use `set --stdin
+<key>` to supply a value through standard input.
+
+### OpenCode command
+
+In an OpenCode session with the [plugin](#opencode-integration), submit
+`/project-config` to view the JSON. If the first `Enter` completes the
+command, press `Enter` again to run it. Select a key with the arrow keys or
+mouse. Press `a` to add, `e` to edit or `d` to delete with confirmation.
+Use `j` and `k` to scroll, `f` for full screen and `q` or `Esc` to close.
+The panel refreshes after changes and checks for external edits every
+15 seconds while open.
+
+You can also submit a change directly in the prompt:
+
+```text
+/project-config set <key> <value>
+/project-config unset <key>
+```
+
+Double-quote a key containing spaces. The rest of a `set` command is one
+value. Both the CLI and the plugin accept JSON or plain text. Input starting
+with `{`, `[` or `"` must be valid JSON. Use a JSON string to preserve
+literal text such as `"true"`. When using a shell, quote arguments so the
+shell preserves any JSON quotes.
+
+The command runs locally and sends no message to the model. The panel
+requires `project_config_get` without a prompt. Writes check
+`project_config_set` or `project_config_unset` before running the CLI.
+
 ## Parallel tasks on a default branch
 
 On `main`, `master` and the branch pointed to by the local `origin/HEAD`,

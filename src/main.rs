@@ -3,12 +3,12 @@ mod store;
 
 use std::{
     env, fs,
-    io::ErrorKind,
+    io::{ErrorKind, Read as _},
     path::PathBuf,
     sync::{Arc, Mutex},
 };
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use clap::{Parser, Subcommand};
 use rmcp::{
     Json, ServerHandler, ServiceExt, handler::server::wrapper::Parameters,
@@ -31,6 +31,17 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Print this repository's settings as JSON, or change one key.
+    Config {
+        /// Include the origin and separate JSON strings for the interactive viewer.
+        #[arg(long)]
+        entries: bool,
+        /// Require the origin shown when the editor opened.
+        #[arg(long, conflicts_with = "entries")]
+        origin: Option<String>,
+        #[command(subcommand)]
+        command: Option<ConfigCommand>,
+    },
     /// Print the current branch's plan as JSON.
     Read {
         /// Read the plan selected by this OpenCode session.
@@ -67,6 +78,75 @@ enum Command {
         #[arg(long)]
         dry_run: bool,
     },
+}
+
+#[derive(Subcommand)]
+enum ConfigCommand {
+    /// Store a JSON value or plain text.
+    Set {
+        /// Read the value from standard input.
+        #[arg(long, conflicts_with = "value")]
+        stdin: bool,
+        key: String,
+        #[arg(required_unless_present = "stdin", allow_hyphen_values = true)]
+        value: Option<String>,
+    },
+    /// Remove one setting.
+    Unset { key: String },
+}
+
+fn run_config(
+    db: &Connection,
+    command: Option<ConfigCommand>,
+    entries: bool,
+    origin: Option<String>,
+) -> Result<()> {
+    let remote = checkout::origin()?;
+    ensure!(origin.is_none_or(|o| o == remote), "Repository changed");
+    ensure!(
+        !entries || command.is_none(),
+        "Use --entries without a subcommand"
+    );
+    match command {
+        None => {
+            let values = config::list(db, &remote)?;
+            if entries {
+                // Keep numbers as JSON text across the JavaScript RPC boundary.
+                let mut entries = Vec::new();
+                for (key, value) in values {
+                    entries.push(serde_json::json!({"key":key, "json":serde_json::to_string_pretty(&value)?}));
+                }
+                println!(
+                    "{}",
+                    serde_json::json!({"remote":remote, "entries":entries})
+                );
+            } else {
+                println!("{}", serde_json::to_string_pretty(&values)?);
+            }
+        }
+        Some(ConfigCommand::Set { key, value, .. }) => {
+            let text = match value {
+                Some(text) => text,
+                None => {
+                    let mut text = String::new();
+                    std::io::stdin().read_to_string(&mut text)?;
+                    text
+                }
+            };
+            let value = match serde_json::from_str(&text) {
+                Ok(value) => value,
+                Err(e) if text.trim_start().starts_with(['{', '[', '"']) => {
+                    return Err(e).context("Invalid JSON");
+                }
+                Err(_) => serde_json::Value::String(text),
+            };
+            config::set(db, &remote, config::Set { key, value })?;
+        }
+        Some(ConfigCommand::Unset { key }) => {
+            config::unset(db, &remote, key)?;
+        }
+    }
+    Ok(())
 }
 
 fn open_database() -> Result<Connection> {
@@ -427,6 +507,11 @@ async fn main() -> Result<()> {
     let cli = Cli::parse();
     let mut db = open_database()?;
     match cli.command {
+        Some(Command::Config {
+            command,
+            entries,
+            origin,
+        }) => return run_config(&db, command, entries, origin),
         Some(Command::Read {
             session_id,
             name,
