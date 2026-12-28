@@ -6,7 +6,7 @@ import type { Plugin } from "@opencode/plugin"
 import type { PermissionEvaluation } from "@opencode/plugin/promise/permission"
 import type { SessionStep } from "@opencode/plugin/promise/session"
 import plugin from "./index"
-import type { ConfigChange, ConfigSnapshot, DocumentIndex, ReadDocumentInput } from "./rpc"
+import type { ConfigChange, ConfigSnapshot, DocumentIndex, ReadDocumentInput, SidebarEntry } from "./rpc"
 
 const directory = mkdtempSync(join(tmpdir(), "plan test "))
 const path = process.env.PATH
@@ -50,7 +50,7 @@ async function setup(status = "connected") {
     readConfig: (input: { sessionID: string }) => Promise<{ config?: ConfigSnapshot }>
     writeConfig: (input: ConfigChange & { sessionID: string }) => Promise<{ saved: boolean; error?: string }>
     read: (input: { sessionID: string; details?: boolean }) => Promise<unknown>
-    documentKeys: (input: { sessionID: string }) => Promise<{ keys?: string[] }>
+    documentKeys: (input: { sessionID: string }) => Promise<{ entries?: SidebarEntry[] }>
     listDocuments: (input: { sessionID: string }) => Promise<{ index?: DocumentIndex }>
     readDocument: (input: ReadDocumentInput) => Promise<{ details?: string }>
   }
@@ -161,7 +161,10 @@ test("the viewer lists all summaries and reads only the selected task, key and r
     ...scope, documents: documents.map((d) => ({ ...d, details: "hidden" })),
   }))
   const { index } = await listDocuments(input)
-  expect(index).toEqual({ task: expect.any(String), branch: "master", name: "shipping", documents })
+  expect(index).toEqual({
+    task: expect.any(String), archiveRevision: 0, branch: "master", name: "shipping",
+    documents: documents.map((d) => ({ ...d, id: expect.any(String) })),
+  })
   expect(assertPermission.mock.calls.map(([p]) => p.action)).toEqual(["project_document_list"])
   const selection = { ...input, task: index!.task, key: entry.key, revision: entry.revision }
   const details = "## Findings\n- Fixed"
@@ -191,14 +194,14 @@ test("the sidebar returns all keys from one snapshot, with a saved plan first", 
   const { documentKeys, assertPermission, location } = await setup()
   const input = { sessionID: "ses_test" }
   const documents = Array.from({ length: 15 }, (_, i) => ({ key: `note-${i}`, revision: 3, overview: "Private" }))
-  const keys = documents.map((d) => d.key)
+  const entries = documents.map((d) => ({ key: d.key, revision: d.revision, id: expect.any(String) }))
   writeCliResult(plan, { ...plan, documents })
-  expect(await documentKeys(input)).toEqual({ keys: ["plan", ...keys] })
+  expect(await documentKeys(input)).toEqual({ entries: [{ key: "plan" }, ...entries] })
   expect(assertPermission.mock.calls.map(([p]) => p.action).sort()).toEqual(["project_document_list", "project_plan_read"])
   writeCliResult(plan, { ...plan, overview: null, documents })
-  expect(await documentKeys(input)).toEqual({ keys })
+  expect(await documentKeys(input)).toEqual({ entries })
   writeCliResult(plan, { ...plan, overview: null, documents: [] })
-  expect(await documentKeys(input)).toEqual({ keys: [] })
+  expect(await documentKeys(input)).toEqual({ entries: [] })
   location.directory = "/other"
   expect(await documentKeys(input)).toEqual({})
 })
@@ -213,11 +216,34 @@ test("the sidebar respects independent permissions for the plan and document lis
   assertPermission.mockImplementation(async ({ action }) => {
     if (denied.has(action)) throw new Error("denied")
   })
-  expect(await documentKeys(input)).toEqual({ keys: ["implementation-report"] })
+  expect(await documentKeys(input)).toEqual({ entries: [{ key: "implementation-report", revision: 2, id: expect.any(String) }] })
   denied.add("project_document_list")
   expect(await documentKeys(input)).toEqual({})
   denied.delete("project_plan_read")
-  expect(await documentKeys(input)).toEqual({ keys: ["plan"] })
+  expect(await documentKeys(input)).toEqual({ entries: [{ key: "plan" }] })
+})
+
+test("the viewer matches the clicked key across edits, even with identical labels", async () => {
+  const { documentKeys, listDocuments } = await setup()
+  const input = { sessionID: "ses_test" }
+  const scope = { ...plan, remote: "example", name: "shipping" }
+  const documents = ["api notes", "api-notes"].map((key) => ({ key, revision: 1, overview: "Private" }))
+  writeCliResult(scope, { ...scope, documents })
+  const row = (await documentKeys(input)).entries![2]
+  if (!("id" in row)) throw new Error("Missing sidebar document ID")
+  const list = async (changes = {}) => {
+    writeFileSync(join(directory, "documents.json"), JSON.stringify({ ...scope, archive_revision: 0, documents, ...changes }))
+    return (await listDocuments(input)).index!.documents.map((doc) => doc.id)
+  }
+  const ids = await list()
+  expect(ids[1]).toBe(row.id)
+  expect(ids[0]).not.toBe(row.id)
+  expect(await list({ documents: [{ ...documents[1], revision: 2 }] })).toEqual([row.id])
+  await list({ archive_revision: 2, documents: [{ ...documents[1], revision: 3 }] })
+  expect((await listDocuments(input)).index?.archiveRevision).toBe(2)
+  for (const change of [{ remote: "other" }, { name: "other" }, { branch: "other" }]) {
+    expect(await list(change)).not.toContain(row.id)
+  }
 })
 
 test("plan reads are scoped to this worktree and omit the remote and details", async () => {

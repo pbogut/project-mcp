@@ -1,5 +1,5 @@
 import type { Plugin } from "@opencode/plugin/tui"
-import { PlanRpc, type BranchPlan, type ConfigSnapshot, type DocumentIndex, type DocumentSelection } from "./rpc"
+import { PlanRpc, type BranchPlan, type ConfigSnapshot, type DocumentIndex, type DocumentSelection, type SidebarEntry } from "./rpc"
 
 const previewLimit = 110
 
@@ -33,12 +33,12 @@ export function watchDocumentKeys(
   ctx: Plugin.Context,
   sessionID: string,
   directory: string,
-  show: (keys: ReadState<string[]>) => void,
+  show: (entries: ReadState<SidebarEntry[]>) => void,
 ) {
   const rpc = ctx.client.rpc(PlanRpc)
   return watch(ctx, sessionID, directory, show, ["updated", "documentsUpdated"], async () => {
     const result = await rpc.documentKeys({ sessionID }, { location: { directory } })
-    return (result as { keys?: string[] }).keys
+    return (result as { entries?: SidebarEntry[] }).entries
   })
 }
 

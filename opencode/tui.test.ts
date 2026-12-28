@@ -3,27 +3,29 @@ import type { Plugin } from "@opencode/plugin/tui"
 import type { DialogPromptOptions, KeymapCommand, KeymapLayer, PanelInput, SlotClaim } from "@opencode/plugin/tui/context"
 import { RGBA } from "@opentui/core"
 import { ensureSolidTransformPlugin } from "@opentui/solid/bun-plugin"
-import type { ConfigSnapshot, DocumentIndex } from "./rpc"
+import type { ConfigSnapshot, DocumentIndex, SidebarEntry } from "./rpc"
 
 ensureSolidTransformPlugin()
 const { testRender } = await import("@opentui/solid")
+const { createSignal } = await import("solid-js")
 const { PluginContextProvider } = await import("@opencode/plugin/tui")
 const { default: plugin } = await import("./tui")
 const { configCommand } = await import("./config")
 
 const index = {
-  branch: "checkout", task: "task-id",
+  branch: "checkout", task: "task-id", archiveRevision: 0,
   documents: [
     { key: "api", revision: 1, overview: "API notes" },
     { key: "report", revision: 2, overview: "Fix\ntaxes" },
     ...Array.from({ length: 20 }, (_, i) => ({ key: `note-${i}`, revision: 1, overview: "Other" })),
-  ],
+  ].map((doc) => ({ ...doc, id: `id-${doc.key}` })),
 }
 
-test("the sidebar shows only names and a live count for the selected task", async () => {
+test("the sidebar shows names when expanded and a live count only when collapsed", async () => {
   let render!: SlotClaim<"sidebar.content">["render"]
   const events = new Map<string, () => Promise<void>>()
-  const documentKeys = mock(async (): Promise<{ keys?: string[] }> => ({ keys: ["plan", "implementation-report"] }))
+  const report = { key: "implementation-report", id: "report-id", revision: 1 }
+  const documentKeys = mock(async (): Promise<{ entries?: SidebarEntry[] }> => ({ entries: [{ key: "plan" }, report] }))
   const rpc = {
     documentKeys,
     events: {
@@ -34,10 +36,11 @@ test("the sidebar shows only names and a live count for the selected task", asyn
     },
   }
   const open = mock((_name: string) => true)
+  const muted = RGBA.fromHex("#828bb8")
   const ctx = {
     client: { rpc: () => rpc },
     data: { listen: () => () => {}, session: { get: () => ({ location: { directory: "/checkout" } }) } },
-    theme: { text: {} },
+    theme: { text: { muted } },
     keymap: { layer() {} },
     ui: {
       panel: { open },
@@ -53,26 +56,32 @@ test("the sidebar shows only names and a live count for the selected task", asyn
     get children() { return render({ sessionID: "ses_test" }) },
   }), { width: 35, height: 6 })
   try {
-    const frame = await ui.waitForFrame((frame) => frame.includes("Documents (2)"))
+    const frame = await ui.waitForFrame((frame) => frame.includes("Implementation report"))
     expect(documentKeys).toHaveBeenCalledWith({ sessionID: "ses_test" }, { location: { directory: "/checkout" } })
-    expect(frame.trim().split("\n").map((s) => s.trim())).toEqual(["▼ Documents (2)", "• Plan", "• Implementation report"])
+    expect(frame.trim().split("\n").map((s) => s.trim())).toEqual(["▼ Documents", "• Plan", "• Implementation report"])
     await ui.mockMouse.click(3, 1)
     expect(open).toHaveBeenCalledWith("project-mcp.plan")
     await ui.mockMouse.click(3, 0)
     await ui.waitForFrame((frame) => frame.includes("▶ Documents (2)") && !frame.includes("Plan"))
-    documentKeys.mockResolvedValueOnce({ keys: ["implementation-report"] })
+    const count = ui.captureSpans().lines[0].spans.find((span) => span.text.includes("(2)"))
+    expect(count?.fg.equals(muted)).toBe(true)
+    documentKeys.mockResolvedValueOnce({ entries: [report] })
     await events.get("updated")!()
     await ui.waitForFrame((frame) => frame.includes("▶ Documents (1)") && !frame.includes("report"))
     await ui.mockMouse.click(3, 0)
     await ui.waitForFrame((frame) => frame.includes("Implementation report") && !frame.includes("Plan"))
-    documentKeys.mockResolvedValueOnce({ keys: ["plan", "Plan", "api-notes", "api notes"] })
+    documentKeys.mockResolvedValueOnce({ entries: [
+      { key: "plan" }, ...["Plan", "api-notes", "api notes"].map((key) => ({ key, id: key, revision: 1 })),
+    ] })
     await events.get("documentsUpdated")!()
-    const duplicates = await ui.waitForFrame((frame) => frame.includes("Documents (4)"))
+    const duplicates = await ui.waitForFrame((frame) => frame.includes("Api notes"))
     expect(duplicates.match(/• Plan/g)).toHaveLength(2)
     expect(duplicates.match(/• Api notes/g)).toHaveLength(2)
-    documentKeys.mockResolvedValueOnce({ keys: [] })
+    documentKeys.mockResolvedValueOnce({ entries: [] })
     await events.get("documentsUpdated")!()
-    await ui.waitForFrame((frame) => frame.trim() === "▼ Documents (0)")
+    await ui.waitForFrame((frame) => frame.trim() === "▼ Documents")
+    await ui.mockMouse.click(3, 0)
+    await ui.waitForFrame((frame) => frame.trim() === "▶ Documents (0)")
     documentKeys.mockResolvedValueOnce({})
     await events.get("updated")!()
     await ui.waitForFrame((frame) => !frame.trim())
@@ -82,8 +91,9 @@ test("the sidebar shows only names and a live count for the selected task", asyn
   expect(events.size).toBe(0)
 })
 
-async function viewer(command = "documents") {
+async function viewer(command = "documents", sidebar?: SidebarEntry[]) {
   let render!: SlotClaim<"session.panel">["render"]
+  let renderSidebar!: SlotClaim<"sidebar.content">["render"]
   let refresh!: () => Promise<void>
   let layer!: KeymapLayer
   let slash!: KeymapCommand
@@ -93,6 +103,7 @@ async function viewer(command = "documents") {
   const config: ConfigSnapshot = { remote: "repo", entries: [] }
   const first = Promise.withResolvers<{ index: DocumentIndex }>()
   const rpc = {
+    documentKeys: mock(async () => ({ entries: sidebar })),
     events: {
       on(name: string, handler: typeof refresh) {
         if (name === (command === "documents" ? "documentsUpdated" : "configUpdated")) refresh = handler
@@ -104,14 +115,20 @@ async function viewer(command = "documents") {
     readConfig: mock(async (): Promise<{ config?: ConfigSnapshot }> => ({ config: structuredClone(config) })),
     writeConfig: mock(async () => ({ saved: true })),
   }
+  const [name, setName] = createSignal("")
+  const [directory, setDirectory] = createSignal("/checkout")
+  let changed!: (event: unknown) => void
   const panel: PanelInput = {
-    name: "", sessionID: "ses_test", width: 70, presentation: "panel", focused: true,
+    get name() { return name() }, sessionID: "ses_test", width: 70, presentation: "panel", focused: true,
     close: mock(() => {}), focus() {}, toggleFullscreen: mock(() => {}),
   }
   const color = RGBA.fromHex("#bbbbbb")
   const ctx = {
     client: { rpc: () => rpc },
-    data: { listen: () => () => {}, session: { get: () => ({ location: { directory: "/checkout" } }) } },
+    data: {
+      listen(handler: typeof changed) { changed = handler; return () => {} },
+      session: { get: () => ({ location: { directory: directory() } }) },
+    },
     theme: {
       text: { feedback: { success: {} } }, markdown: {},
       syntax: { punctuation: color, keyword: color, string: color, number: color, variable: color },
@@ -123,7 +140,7 @@ async function viewer(command = "documents") {
         const found = layer.commands?.find((c) => c.slash?.name === command)
         if (found) {
           slash = found
-          found.run()
+          if (!sidebar) found.run()
         }
       },
     },
@@ -131,9 +148,10 @@ async function viewer(command = "documents") {
       dialog: { prompt, confirm },
       toast: { show: toast },
       router: { current: () => ({ type: "session", sessionID: panel.sessionID }) },
-      panel: { open: (name: string) => Object.assign(panel, { name }) },
+      panel: { open: (id: string) => { setName(id); return true } },
       slot(claim: SlotClaim) {
         if (claim.append === "session.panel") render = claim.render
+        if (claim.append === "sidebar.content") renderSidebar = claim.render
         return () => {}
       },
     },
@@ -141,14 +159,103 @@ async function viewer(command = "documents") {
   await plugin.setup(ctx)
   const ui = await testRender(() => PluginContextProvider({
     value: ctx,
-    get children() { return render(panel) },
+    get children() { return sidebar ? [renderSidebar(panel), render(panel)] : render(panel) },
   }), { width: panel.width, height: 18 })
   Object.assign(ctx, { renderer: ui.renderer })
   await ui.flush()
   const press = (key: string) => layer.commands?.find((c) => c.bind === key)?.run()
-  return { ui, load: () => first.resolve({ index }), refresh, rpc, down: () => press("down"),
-    press, config, slash, prompt, confirm, toast, panel }
+  const statusChanged = () => changed({
+    details: { type: "mcp.status.changed", location: { directory: directory() }, data: { server: "project" } },
+  })
+  return {
+    ui, load: (firstIndex = index) => first.resolve({ index: firstIndex }), refresh: () => refresh(),
+    setDirectory, statusChanged, rpc, down: () => press("down"), press, config, slash, prompt, confirm, toast, panel,
+  }
 }
+
+test("sidebar clicks open the selected revision, switch documents and return to the chooser", async () => {
+  const { ui, rpc, panel, load, press, refresh } = await viewer("documents", [
+    { key: "api", id: "id-api", revision: 1 }, { key: "report", id: "id-report", revision: 1 },
+  ])
+  try {
+    await ui.waitForFrame((frame) => frame.includes("• Report"))
+    await ui.mockMouse.click(3, 2)
+    expect(panel.name).toBe("project-mcp.documents")
+    expect(rpc.readDocument).not.toHaveBeenCalled()
+    load()
+    await ui.waitForFrame((frame) => frame.includes("Findings"))
+    expect(rpc.readDocument).toHaveBeenLastCalledWith(
+      { sessionID: "ses_test", task: "task-id", key: "report", revision: 2 },
+      { location: { directory: "/checkout" } },
+    )
+    await press("escape")
+    await ui.waitForFrame((frame) => frame.includes("› report"))
+    await refresh()
+    expect(rpc.listDocuments).toHaveBeenCalledTimes(2)
+    expect(rpc.readDocument).toHaveBeenCalledTimes(1)
+    await ui.mockMouse.click(3, 1)
+    await ui.waitForFrame((frame) => frame.includes("API notes") && frame.includes("Findings"))
+    await ui.mockMouse.click(3, 2)
+    await ui.waitForFrame((frame) => frame.includes("taxes") && frame.includes("Findings"))
+    expect(rpc.readDocument).toHaveBeenCalledTimes(3)
+  } finally {
+    await ui.dispose()
+  }
+})
+
+test("a sidebar click refreshes an older viewer index before selecting a newly added document", async () => {
+  const { ui, rpc, load, slash } = await viewer("documents", [{ key: "report", id: "id-report", revision: 2 }])
+  try {
+    await slash.run()
+    load({ ...index, documents: [index.documents[0]] })
+    await ui.waitForFrame((frame) => frame.includes("API notes") && frame.includes("• Report"))
+    await ui.mockMouse.click(3, 1)
+    await ui.waitForFrame((frame) => frame.includes("taxes") && frame.includes("Findings"))
+    expect(rpc.listDocuments).toHaveBeenCalledTimes(2)
+  } finally {
+    await ui.dispose()
+  }
+})
+
+test("a click survives a status refresh during loading and is consumed once across directory changes", async () => {
+  const { ui, rpc, load, press, statusChanged, setDirectory } = await viewer("documents", [
+    { key: "report", id: "id-report", revision: 2 },
+  ])
+  try {
+    await ui.waitForFrame((frame) => frame.includes("• Report"))
+    await ui.mockMouse.click(3, 1)
+    statusChanged()
+    await ui.waitForFrame((frame) => frame.includes("Findings"))
+    load()
+    await press("escape")
+    await ui.waitForFrame((frame) => frame.includes("› report"))
+    setDirectory("/checkout/subdir")
+    await ui.flush()
+    expect(ui.captureCharFrame()).toContain("Search documents")
+    expect(rpc.readDocument).toHaveBeenCalledTimes(1)
+    await ui.mockMouse.click(3, 1)
+    await ui.waitForFrame((frame) => frame.includes("Findings"))
+    expect(rpc.readDocument).toHaveBeenCalledTimes(2)
+  } finally {
+    await ui.dispose()
+  }
+})
+
+test.each([
+  { id: "old-report", archiveRevision: 0 },
+  { id: "id-report", archiveRevision: 2 },
+])("a sidebar click cannot follow a key into another or recreated task: %j", async ({ id, archiveRevision }) => {
+  const { ui, rpc, load } = await viewer("documents", [{ key: "report", id, revision: 1 }])
+  try {
+    await ui.waitForFrame((frame) => frame.includes("• Report"))
+    await ui.mockMouse.click(3, 1)
+    load({ ...index, archiveRevision, documents: index.documents.map((doc) => ({ ...doc, revision: 3 })) })
+    await ui.waitForFrame((frame) => frame.includes("API notes"))
+    expect(rpc.readDocument).not.toHaveBeenCalled()
+  } finally {
+    await ui.dispose()
+  }
+})
 
 test("project-config consumes home prompt input locally without opening a panel or writing", async () => {
   const show = mock(() => {})
@@ -312,7 +419,7 @@ test("inserting documents above the keyboard selection keeps it visible", async 
     down()
     await ui.waitForFrame((frame) => frame.includes("› note-0"))
     const changed = structuredClone(index)
-    changed.documents.unshift(...["a", "b", "c"].map((key) => ({ key, revision: 1, overview: "New" })))
+    changed.documents.unshift(...["a", "b", "c"].map((key) => ({ id: key, key, revision: 1, overview: "New" })))
     rpc.listDocuments.mockResolvedValueOnce({ index: changed })
     await refresh()
     await ui.flush()

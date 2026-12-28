@@ -171,11 +171,14 @@ summaries. A task with just documents can resume this way. The
 agent compares the notes with the conversation and can use `plan_update`
 to record missing decisions or progress. The plugin never writes revisions.
 
-The **Documents** sidebar section counts the selected task's readable
-documents and lists their names. A saved plan counts once and appears
-first. Click the heading to collapse or expand the list. An empty task shows
-**Documents (0)**. The section disappears when there's no selected task on
-a default branch or neither read is available.
+The **Documents** sidebar lists the selected task's readable documents.
+A saved plan appears first. Click the heading to collapse the list and
+see the count, or click it again to expand. The section disappears when
+there's no selected task on a default branch or neither read is available.
+
+Click a document to open it in the `/documents` viewer. `Esc` returns to
+the list with that document selected. The viewer opens the latest listed
+revision. If the task changed or was archived, it shows the current list.
 
 Type `/plan` and press `Enter` while **Show branch plan** is highlighted,
 or click **Plan** under **Documents**. Both open the

@@ -90,13 +90,25 @@ function taskID({ remote, branch, name, archive_revision }: {
   return createHash("sha256").update(JSON.stringify([remote, branch, name, archive_revision])).digest("hex")
 }
 
+// Match the raw key across edits. The viewer checks the archive boundary separately.
+function documentID(
+  { remote, branch, name }: { remote: string; branch: string; name?: string },
+  { key }: DocumentSummary,
+) {
+  return createHash("sha256").update(JSON.stringify([remote, branch, name, key])).digest("hex")
+}
+
 async function listDocuments(ctx: Plugin.Context, sessionID: string) {
   const cli = await access(ctx, sessionID, "project_document_list")
   if (!cli) return {}
   const index = await cli.read("documents", [])
   const { branch, name } = index
-  const documents = index.documents.map(({ key, revision, overview }: DocumentSummary) => ({ key, revision, overview }))
-  return { index: { task: taskID(index), branch, ...(name !== undefined && { name }), documents } }
+  const documents = index.documents.map((doc: DocumentSummary) => ({
+    id: documentID(index, doc), key: doc.key, revision: doc.revision, overview: doc.overview,
+  }))
+  return { index: {
+    task: taskID(index), archiveRevision: index.archive_revision, branch, ...(name !== undefined && { name }), documents,
+  } }
 }
 
 async function documentKeys(ctx: Plugin.Context, sessionID: string) {
@@ -104,14 +116,16 @@ async function documentKeys(ctx: Plugin.Context, sessionID: string) {
   if (!cli) {
     const plan = await readPlan(ctx, sessionID)
     if (!plan) return {}
-    return { keys: plan.overview ? ["plan"] : [] }
+    return { entries: plan.overview ? [{ key: "plan" }] : [] }
   }
   // Resolve the session once, even when the task changes during a refresh.
   const includePlan = await cli.check("project_plan_read").then(() => true, () => false)
   const snapshot = includePlan ? await cli.read("read", ["--documents"]) : await cli.read("documents", [])
-  const keys = snapshot.documents.map((doc: DocumentSummary) => doc.key)
-  if (includePlan && snapshot.overview) keys.unshift("plan")
-  return { keys }
+  const entries = snapshot.documents.map((doc: DocumentSummary) => ({
+    key: doc.key, id: documentID(snapshot, doc), revision: doc.revision,
+  }))
+  if (includePlan && snapshot.overview) entries.unshift({ key: "plan" })
+  return { entries }
 }
 
 async function readDocument(ctx: Plugin.Context, input: ReadDocumentInput) {

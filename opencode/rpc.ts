@@ -9,7 +9,15 @@ export type BranchPlan = {
 }
 
 export type DocumentSummary = { key: string; revision: number; overview: string }
-export type DocumentIndex = { task: string; branch: string; name?: string; documents: DocumentSummary[] }
+export type DocumentTarget = { id: string; revision: number }
+export type SidebarEntry = { key: "plan" } | ({ key: string } & DocumentTarget)
+export type DocumentIndex = {
+  task: string
+  archiveRevision: number
+  branch: string
+  name?: string
+  documents: (DocumentSummary & { id: string })[]
+}
 export type DocumentSelection = { task: string; key: string; revision: number }
 export type ReadDocumentInput = DocumentSelection & { sessionID: string }
 
@@ -112,7 +120,17 @@ export const PlanRpc = Rpc.define({
       input: sessionInput,
       output: {
         type: "object",
-        properties: { keys: { type: "array", items: { type: "string" } } },
+        properties: {
+          entries: {
+            type: "array",
+            items: {
+              type: "object",
+              properties: { ...documentRevisionProperties, id: { type: "string" } },
+              required: ["key"],
+              additionalProperties: false,
+            },
+          },
+        },
         additionalProperties: false,
       },
     },
@@ -125,19 +143,20 @@ export const PlanRpc = Rpc.define({
             type: "object",
             properties: {
               task: { type: "string" },
+              archiveRevision: { type: "integer" },
               branch: { type: "string" },
               name: { type: "string" },
               documents: {
                 type: "array",
                 items: {
                   type: "object",
-                  properties: { ...documentRevisionProperties, overview: { type: "string" } },
-                  required: ["key", "revision", "overview"],
+                  properties: { ...documentRevisionProperties, overview: { type: "string" }, id: { type: "string" } },
+                  required: ["key", "revision", "overview", "id"],
                   additionalProperties: false,
                 },
               },
             },
-            required: ["task", "branch", "documents"],
+            required: ["task", "archiveRevision", "branch", "documents"],
             additionalProperties: false,
           },
         },

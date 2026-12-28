@@ -3,38 +3,44 @@ import type { PanelInput } from "@opencode/plugin/tui/context"
 import { SyntaxStyle, type ScrollBoxRenderable } from "@opentui/core"
 import { createEffect, createMemo, createSignal, For, on, onCleanup, Show } from "solid-js"
 import { preview, readDocument, watchDocumentKeys, watchDocuments, watchPlan, type PlanState, type ReadState } from "./plan"
-import type { DocumentIndex } from "./rpc"
+import type { DocumentIndex, DocumentTarget, SidebarEntry } from "./rpc"
 import { configCommand, ConfigPanel, configPanelName } from "./config"
 
 const panelName = "project-mcp.plan"
 const documentsPanel = "project-mcp.documents"
 
-function Sidebar(props: { sessionID: string }) {
+function Sidebar(props: { sessionID: string; openDocument: (target: DocumentTarget) => void }) {
   const ctx = usePlugin()
   const directory = createMemo(() => ctx.data.session.get(props.sessionID)?.location.directory)
-  const [keys, setKeys] = createSignal<ReadState<string[]>>()
+  const [entries, setEntries] = createSignal<ReadState<SidebarEntry[]>>()
   const [expanded, setExpanded] = createSignal(true)
 
   createEffect(() => {
     const cwd = directory()
-    setKeys(undefined)
-    if (cwd) onCleanup(watchDocumentKeys(ctx, props.sessionID, cwd, setKeys))
+    setEntries(undefined)
+    if (cwd) onCleanup(watchDocumentKeys(ctx, props.sessionID, cwd, setEntries))
   })
 
   return (
-    <Show when={keys()}>
-      {(entries) => (
+    <Show when={entries()}>
+      {(rows) => (
         <box flexShrink={0}>
           <text fg={ctx.theme.text.base} onMouseDown={() => setExpanded((open) => !open)}>
-            <b>{expanded() ? "▼" : "▶"} Documents ({entries().length})</b>
+            <b>{expanded() ? "▼" : "▶"} Documents</b>
+            <Show when={!expanded()}>
+              <span style={{ fg: ctx.theme.text.muted }}> ({rows().length})</span>
+            </Show>
           </text>
           <Show when={expanded()}>
-            <For each={entries()}>
-              {(key) => (
+            <For each={rows()}>
+              {(row) => (
                 <text fg={ctx.theme.text.base} wrapMode="none" truncate
-                  onMouseDown={key === "plan" ? () => ctx.ui.panel.open(panelName) : undefined}>
+                  onMouseDown={() => {
+                    if ("id" in row) props.openDocument(row)
+                    else ctx.ui.panel.open(panelName)
+                  }}>
                   <span style={{ fg: ctx.theme.text.muted }}>• </span>
-                  {key.charAt(0).toUpperCase() + key.slice(1).replaceAll("-", " ")}
+                  {row.key.charAt(0).toUpperCase() + row.key.slice(1).replaceAll("-", " ")}
                 </text>
               )}
             </For>
@@ -127,7 +133,7 @@ function MarkdownPanel(props: { panel: PanelInput; title: string; content: PlanS
   )
 }
 
-function DocumentsPanel(props: { panel: PanelInput }) {
+function DocumentsPanel(props: { panel: PanelInput; target?: DocumentTarget; clearTarget: () => void }) {
   const ctx = usePlugin()
   const directory = createMemo(() => ctx.data.session.get(props.panel.sessionID)?.location.directory)
   const [index, setIndex] = createSignal<ReadState<DocumentIndex>>()
@@ -135,6 +141,7 @@ function DocumentsPanel(props: { panel: PanelInput }) {
   const [content, setContent] = createSignal<PlanState>()
   const [query, setQuery] = createSignal("")
   let lastKey: string | undefined
+  let consumed: DocumentTarget | undefined
 
   function reset() {
     lastKey = undefined
@@ -144,6 +151,8 @@ function DocumentsPanel(props: { panel: PanelInput }) {
 
   createEffect(() => {
     const cwd = directory()
+    // Each click starts with a fresh index, even if the viewer was already open.
+    const target = props.target
     setIndex(undefined)
     reset()
     if (!cwd) return
@@ -152,8 +161,15 @@ function DocumentsPanel(props: { panel: PanelInput }) {
       if (task !== undefined && next?.task !== task) reset()
       task = next?.task
       setIndex(next)
+      // Loading can repeat, and changing directories restarts the watcher.
+      if (!target || target === consumed || next === undefined) return
+      consumed = target
+      if (!next || target.revision <= next.archiveRevision) return
+      const entry = next.documents.find((doc) => doc.id === target.id)
+      if (entry && entry.revision >= target.revision) setKey(entry.key)
     }))
   })
+  onCleanup(props.clearTarget)
 
   createEffect(() => {
     const current = index()
@@ -265,12 +281,13 @@ function DocumentList(props: {
 export default Plugin.define({
   id: "project-mcp.tui",
   setup(ctx) {
+    const [target, setTarget] = createSignal<DocumentTarget & { sessionID: string }>()
     const command = (id: string, name: string, title: string) => ({
       id, title,
       palette: true as const,
       slash: { name },
       enabled: () => ctx.ui.router.current().type === "session",
-      run: () => { ctx.ui.panel.open(id) },
+      run: () => { setTarget(undefined); ctx.ui.panel.open(id) },
     })
     ctx.keymap.layer(() => ({
       mode: "global",
@@ -282,7 +299,12 @@ export default Plugin.define({
     }))
     const sidebar = ctx.ui.slot({
       append: "sidebar.content",
-      render: (input) => <Sidebar sessionID={input.sessionID} />,
+      render: (input) => (
+        <Sidebar sessionID={input.sessionID} openDocument={(document) => {
+          setTarget({ ...document, sessionID: input.sessionID })
+          if (!ctx.ui.panel.open(documentsPanel)) setTarget(undefined)
+        }} />
+      ),
     })
     const panel = ctx.ui.slot({
       append: "session.panel",
@@ -292,7 +314,10 @@ export default Plugin.define({
             <PlanPanel panel={input} />
           </Show>
           <Show when={input.name === documentsPanel}>
-            <DocumentsPanel panel={input} />
+            <DocumentsPanel panel={input}
+              target={target()?.sessionID === input.sessionID ? target() : undefined}
+              clearTarget={() => setTarget(undefined)}
+            />
           </Show>
           <Show when={input.name === configPanelName}>
             <ConfigPanel panel={input} />

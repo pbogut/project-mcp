@@ -12,8 +12,8 @@ test("the preview collapses whitespace and shortens long notes", () => {
 test("the list watcher refreshes summaries and a separate read requests an exact revision", async () => {
   const sessionID = "ses_test"
   const location = { directory: "/checkout" }
-  const entry = { key: "implementation-report", revision: 1, overview: "Reviewed" }
-  const index = { task: "task-id", branch: "checkout", documents: [entry] }
+  const entry = { id: "doc-id", key: "implementation-report", revision: 1, overview: "Reviewed" }
+  const index = { task: "task-id", archiveRevision: 0, branch: "checkout", documents: [entry] }
   const pending = Promise.withResolvers<{ index: DocumentIndex }>()
   const listDocuments = mock(async () => ({ index })).mockReturnValueOnce(pending.promise)
   const read = mock(async () => ({ details: "## Findings" }))
