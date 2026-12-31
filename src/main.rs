@@ -245,9 +245,10 @@ struct Children {
     without asking the user. Copy the name into updates. Other branches use one unnamed task. \
     config_get, config_set and config_unset access one JSON value by literal key. \
     Local worktrees and clones with the same origin share these settings. \
-    Tasks can have temporary Markdown documents even without a plan. In Plan or Build, use \
-    document_list and document_read for these notes. Use document_append for new decisions or \
-    progress without reading the body. Read full details before replacing with document_update. \
+    In Plan or Build, use decisions_read and decisions_append for the task's append-only decision log. \
+    Send just the new Markdown in details. Record corrections as new entries. \
+    Tasks can have temporary Markdown documents even without a plan. Use document_list for the index. \
+    For other notes, use document_read and document_append. Read full details before replacing with document_update. \
     To present a saved version, read that exact revision with details. \
     Saving or presenting a document grants no approval. \
     In Plan mode, use plan_update to create and revise local planning notes. Stay in Plan mode for this. \
@@ -381,7 +382,7 @@ impl Server {
         .await
     }
 
-    /// List this task's temporary document keys, revisions and overviews, excluding its plan.
+    /// List this task's document keys, revisions and overviews, including decisions but excluding its plan.
     /// Like plan_read, records this worktree for archive checks.
     #[tool(annotations(
         destructive_hint = false,
@@ -399,8 +400,9 @@ impl Server {
         .await
     }
 
-    /// Read a task document. Null overview means absent. For presentation request an exact
-    /// revision and details:true. Like plan_read, records this worktree for archive checks.
+    /// Read a task document. Use decisions_read for decisions. Null overview means absent.
+    /// For presentation request an exact revision and details:true. Like plan_read,
+    /// records this worktree for archive checks.
     #[tool(annotations(
         destructive_hint = false,
         idempotent_hint = true,
@@ -417,7 +419,7 @@ impl Server {
         .await
     }
 
-    /// Save a full local Markdown document in Plan or Build without presenting it.
+    /// Save a full local Markdown document in Plan or Build. The keys plan and decisions are reserved.
     /// Copy remote, branch, name if present, key and revision from document_read.
     /// Leaves the plan, checkout and Git untouched. Returns the new revision and overview.
     #[tool(annotations(
@@ -434,7 +436,7 @@ impl Server {
             .await
     }
 
-    /// Append new Markdown to the current task document without reading its body.
+    /// Append new Markdown to a task document. Use decisions_append for decisions.
     /// Include overview to create it. Reuse the returned identity and revision to guard
     /// against task changes. Returns metadata only. Retrying can duplicate an entry.
     #[tool(annotations(
@@ -450,6 +452,44 @@ impl Server {
     ) -> Result<Json<documents::Document>, String> {
         self.run(move |db, checkout| documents::append(db, checkout, session_id(&meta), input))
             .await
+    }
+
+    /// Read this task's decision log, including Markdown by default. Null overview means no entries.
+    /// Like plan_read, records this worktree for archive checks.
+    #[tool(annotations(
+        destructive_hint = false,
+        idempotent_hint = true,
+        open_world_hint = false
+    ))]
+    async fn decisions_read(
+        &self,
+        Parameters(input): Parameters<documents::ReadDecisions>,
+        meta: RequestMetaObject,
+    ) -> Result<Json<documents::Document>, String> {
+        self.run(move |db, checkout| {
+            Ok(documents::read_decisions(db, checkout, session_id(&meta), input)?.data)
+        })
+        .await
+    }
+
+    /// Append Markdown to this task's decision log, creating it on first use. Returns metadata only.
+    /// To guard against task changes, copy remote, branch, name if present and revision from decisions_read.
+    /// Retrying can duplicate an entry.
+    #[tool(annotations(
+        read_only_hint = false,
+        destructive_hint = false,
+        idempotent_hint = false,
+        open_world_hint = false
+    ))]
+    async fn decisions_append(
+        &self,
+        Parameters(input): Parameters<documents::AppendDecisions>,
+        meta: RequestMetaObject,
+    ) -> Result<Json<documents::Document>, String> {
+        self.run(move |db, checkout| {
+            documents::append_decisions(db, checkout, session_id(&meta), input)
+        })
+        .await
     }
 
     /// Read the parent of this parent--suffix branch. For named plans, omit name
@@ -556,7 +596,15 @@ async fn main() -> Result<()> {
         }) => {
             let checkout = Checkout::current()?;
             let session = session_id.as_deref();
-            if let Some(key) = key {
+            if key.as_deref() == Some(documents::DECISIONS) {
+                let input = documents::ReadDecisions {
+                    name,
+                    revision,
+                    details: Some(true),
+                };
+                let doc = documents::read_decisions(&mut db, &checkout, session, input)?;
+                println!("{}", serde_json::to_string(&doc)?);
+            } else if let Some(key) = key {
                 let input = documents::Read {
                     key,
                     name,

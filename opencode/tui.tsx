@@ -9,6 +9,10 @@ import { configCommand, ConfigPanel, configPanelName } from "./config"
 const panelName = "project-mcp.plan"
 const documentsPanel = "project-mcp.documents"
 
+function documentTitle(key: string) {
+  return key === "decisions" ? "Decisions" : key
+}
+
 function Sidebar(props: { sessionID: string; openDocument: (target: DocumentTarget) => void }) {
   const ctx = usePlugin()
   const directory = createMemo(() => ctx.data.session.get(props.sessionID)?.location.directory)
@@ -194,7 +198,7 @@ function DocumentsPanel(props: { panel: PanelInput; target?: DocumentTarget; cle
       <DocumentList panel={props.panel} index={index()} query={query()} search={setQuery} open={setKey} initialKey={lastKey} />
     }>
       {(selected) => (
-        <MarkdownPanel panel={props.panel} title={selected()} content={content()} back={() => setKey(undefined)} />
+        <MarkdownPanel panel={props.panel} title={documentTitle(selected())} content={content()} back={() => setKey(undefined)} />
       )}
     </Show>
   )
@@ -263,7 +267,7 @@ function DocumentList(props: {
               <box id={`document-${doc.key}`} flexShrink={0} paddingBottom={1} onMouseDown={() => props.open(doc.key)}>
                 <box flexDirection="row" gap={1}>
                   <text fg={ctx.theme.text.base} flexGrow={1} wrapMode="none" truncate>
-                    {active() ? "› " : "  "}<b>{doc.key}</b>
+                    {active() ? "› " : "  "}<b>{documentTitle(doc.key)}</b>
                   </text>
                   <text fg={ctx.theme.text.muted} flexShrink={0}>r{doc.revision}</text>
                 </box>

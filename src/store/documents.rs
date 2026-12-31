@@ -5,6 +5,8 @@ use serde::{Deserialize, Serialize};
 
 use super::{Checkout, DEFAULT};
 
+pub const DECISIONS: &str = "decisions";
+
 // A viewer must distinguish a recreated task from a new edit to the old one.
 // The CLI sees this marker. MCP clients use the document revision instead.
 #[derive(Serialize)]
@@ -59,6 +61,10 @@ pub struct Document {
 
 fn check_key(key: &str) -> Result<()> {
     ensure!(key != "plan", "The document key plan is reserved.");
+    ensure!(
+        key != DECISIONS,
+        "Decisions are append-only. Use decisions_read or decisions_append."
+    );
     super::check_key(key)
 }
 
@@ -138,6 +144,35 @@ pub fn read(
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+pub struct ReadDecisions {
+    /// Inspect a named task without changing the session selection.
+    pub name: Option<String>,
+    /// Read this exact saved revision. Omit for the latest.
+    pub revision: Option<i64>,
+    /// Include the full Markdown by default. Pass false for metadata only.
+    pub details: Option<bool>,
+}
+
+pub fn read_decisions(
+    db: &mut Connection,
+    checkout: &Checkout,
+    session: Option<&str>,
+    input: ReadDecisions,
+) -> Result<View<Document>> {
+    super::with_task(db, checkout, session, input.name.as_deref(), |db, name| {
+        lookup(
+            db,
+            checkout,
+            name,
+            DECISIONS,
+            input.revision,
+            input.details.unwrap_or(true),
+        )
+    })
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct Update {
     pub remote: String,
     pub branch: String,
@@ -198,6 +233,50 @@ pub fn append(
     input: Append,
 ) -> Result<Document> {
     check_key(&input.key)?;
+    append_entry(db, checkout, session, input)
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AppendDecisions {
+    /// Optional expected origin.
+    pub remote: Option<String>,
+    /// Optional expected branch.
+    pub branch: Option<String>,
+    /// Omit all three identity fields to use the selected task. With remote or
+    /// branch supplied, an omitted name identifies the unnamed task.
+    pub name: Option<String>,
+    /// Any decisions revision in the current task. Required after archival.
+    #[serde(default)]
+    pub revision: i64,
+    /// New Markdown only. The server separates entries with a blank line.
+    pub details: String,
+}
+
+pub fn append_decisions(
+    db: &mut Connection,
+    checkout: &Checkout,
+    session: Option<&str>,
+    input: AppendDecisions,
+) -> Result<Document> {
+    let entry = Append {
+        remote: input.remote,
+        branch: input.branch,
+        name: input.name,
+        key: DECISIONS.into(),
+        revision: input.revision,
+        overview: Some("Task decisions".into()),
+        details: input.details,
+    };
+    append_entry(db, checkout, session, entry)
+}
+
+fn append_entry(
+    db: &mut Connection,
+    checkout: &Checkout,
+    session: Option<&str>,
+    input: Append,
+) -> Result<Document> {
     ensure!(
         !input.details.trim().is_empty(),
         "Provide Markdown to append."
@@ -222,7 +301,12 @@ pub fn append(
     // Concurrent appends can share a base revision, but an archived task cannot.
     ensure!(
         (view.archive_revision..=doc.revision).contains(&input.revision),
-        "Revision outside this task. Confirm the task and call document_read without details."
+        "Revision outside this task. Confirm the task and call {} with details:false.",
+        if input.key == DECISIONS {
+            "decisions_read"
+        } else {
+            "document_read"
+        }
     );
     if doc.overview.is_none() {
         super::check_overview(input.overview.as_deref())?;
@@ -285,14 +369,15 @@ fn summaries_since(
     let mut query = db.prepare(
         "SELECT key, max(revision), overview FROM document_revisions
          WHERE remote_url=?1 AND branch=?2 AND name=?3 AND revision > ?4
-         GROUP BY key ORDER BY key",
+         GROUP BY key ORDER BY key = ?5 DESC, key",
     )?;
     let rows = query.query_map(
         params![
             checkout.remote,
             checkout.branch,
             name.unwrap_or(DEFAULT),
-            archived
+            archived,
+            DECISIONS
         ],
         |r| {
             Ok(Summary {

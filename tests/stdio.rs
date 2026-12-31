@@ -480,6 +480,127 @@ fn report_without_a_plan_survives_restart_and_presents_an_exact_revision() {
 }
 
 #[test]
+fn decisions_are_append_only_and_scoped_to_the_selected_task() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = repo(tmp.path(), "shop");
+    git(&dir, &["switch", "-c", "main"]);
+    let mut client = Client::start(tmp.path(), &dir);
+    client.session = Some("ses_a");
+    let first = json!({"details":"## Routing\nUse the courier."});
+    assert_eq!(
+        client.call("decisions_append", first.clone())["isError"],
+        true
+    );
+    let plan = client.select("shipping");
+    let empty = client.content("decisions_read", json!({}));
+    assert_eq!(empty["revision"], 0);
+    assert!(empty["overview"].is_null());
+    assert_eq!(
+        client.call("decisions_append", json!({"details":" \n"}))["isError"],
+        true
+    );
+    assert_eq!(client.content("plan_list", json!({}))["plans"], json!([]));
+
+    let saved = client.content("decisions_append", first.clone());
+    assert_eq!(saved["name"], "shipping");
+    assert_eq!(saved["key"], "decisions");
+    assert_eq!(saved["revision"], 1);
+    assert!(saved.get("details").is_none());
+    assert_eq!(
+        client.content("decisions_read", json!({"details":false})),
+        saved
+    );
+    assert_eq!(client.read(), plan);
+    let mut replacement = saved;
+    replacement["details"] = json!("Overwrite");
+    for tool in ["document_update", "document_append"] {
+        assert_eq!(client.call(tool, replacement.clone())["isError"], true);
+    }
+    assert_eq!(
+        client.call("document_read", json!({"key":"decisions"}))["isError"],
+        true
+    );
+    client.content(
+        "decisions_append",
+        json!({"details":"Correction: use pickup."}),
+    );
+    let log = client.content("decisions_read", json!({}));
+    assert_eq!(log["revision"], 2);
+    assert_eq!(
+        log["details"],
+        "## Routing\nUse the courier.\n\nCorrection: use pickup."
+    );
+    client.select("tax");
+    let old = client.content("decisions_read", json!({"name":"shipping","revision":1}));
+    assert_eq!(old["details"], first["details"]);
+    let wrong = json!({"name":"shipping","details":"Wrong task"});
+    assert_eq!(client.call("decisions_append", wrong)["isError"], true);
+    assert!(client.content("decisions_read", json!({}))["overview"].is_null());
+}
+
+#[test]
+fn concurrent_decisions_create_one_log_and_keep_both_entries() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = repo(tmp.path(), "shop");
+    let mut a = Client::start(tmp.path(), &dir);
+    let mut b = Client::start(tmp.path(), &dir);
+    let (left, right) = std::thread::scope(|s| {
+        let left = s.spawn(|| a.content("decisions_append", json!({"details":"Left"})));
+        let right = b.content("decisions_append", json!({"details":"Right"}));
+        (left.join().unwrap(), right)
+    });
+    assert_ne!(left["revision"], right["revision"]);
+    let saved = a.content("decisions_read", json!({}));
+    assert_eq!(saved["revision"], 2);
+    let expected = if left["revision"] == 1 {
+        "Left\n\nRight"
+    } else {
+        "Right\n\nLeft"
+    };
+    assert_eq!(saved["details"], expected);
+}
+
+#[test]
+fn decisions_keep_existing_history_and_respect_archive_boundaries() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = repo(tmp.path(), "shop");
+    let mut client = Client::start(tmp.path(), &dir);
+    // Simulate a document saved before the key became reserved.
+    client.save_document("old", "Shipping choices", "Original");
+    rusqlite::Connection::open(tmp.path().join("project-mcp/project.db"))
+        .unwrap()
+        .execute(
+            "UPDATE document_revisions SET key='decisions' WHERE key='old'",
+            [],
+        )
+        .unwrap();
+    let stale = json!({"revision":1,"details":"Late"});
+    client.content("decisions_append", json!({"details":"New"}));
+    let saved = client.content("decisions_read", json!({}));
+    assert_eq!(saved["details"], "Original\n\nNew");
+    assert_eq!(saved["overview"], "Shipping choices");
+    let mut target = client.read();
+    target.as_object_mut().unwrap().remove("overview");
+    target["documents"] = json!({"decisions":1});
+    assert_eq!(client.call("plan_archive", target.clone())["isError"], true);
+    target["documents"] = json!({"decisions":2});
+    client.content("plan_archive", target);
+    let empty = client.content("decisions_read", json!({}));
+    assert!(empty["overview"].is_null());
+    assert_eq!(
+        client.call("decisions_read", json!({"revision":1}))["isError"],
+        true
+    );
+    let entry = json!({"revision":empty["revision"],"details":"Fresh"});
+    client.content("decisions_append", entry);
+    assert_eq!(client.call("decisions_append", stale)["isError"], true);
+    assert_eq!(
+        client.content("decisions_read", json!({}))["details"],
+        "Fresh"
+    );
+}
+
+#[test]
 fn append_records_only_new_markdown_and_keeps_previous_revisions() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = repo(tmp.path(), "shop");
@@ -1032,16 +1153,24 @@ fn cli_documents_matches_mcp_for_the_selected_task_and_revision() {
     };
 
     client.save_document("-notes", "Tax", "## Rates");
-    assert_eq!(read(&[]), client.content("document_list", json!({})));
+    client.content("decisions_append", json!({"details":"First"}));
+    client.content("decisions_append", json!({"details":"Next"}));
+    let index = client.content("document_list", json!({}));
+    assert_eq!(index["documents"][0]["key"], "decisions");
+    assert_eq!(read(&[]), index);
+    assert_eq!(
+        read(&["--key=decisions", "--revision", "1"]),
+        client.content("decisions_read", json!({"revision":1}))
+    );
     assert_eq!(read(&["--key=-notes"]), client.document("-notes"));
     let mut target = client.read();
     target.as_object_mut().unwrap().remove("overview");
-    target["documents"] = json!({"-notes": 1});
+    target["documents"] = json!({"-notes": 1, "decisions": 2});
     client.content("plan_archive", target);
     client.save_document("-notes", "Replacement", "## Fresh task");
     for args in [&[][..], &["--key=-notes"][..]] {
         let result: Value = serde_json::from_slice(&cli(args).stdout).unwrap();
-        assert_eq!(result["archive_revision"], 2);
+        assert_eq!(result["archive_revision"], 3);
     }
 
     git(&dir, &["switch", "-c", "master"]);

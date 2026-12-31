@@ -26,6 +26,7 @@ case "$*" in
   "read --session-id ses_test --details") cat ./details.json ;;
   "documents --session-id ses_test") cat ./documents.json ;;
   "documents --session-id ses_test --key=-notes --revision 2") cat ./document.json ;;
+  "documents --session-id ses_test --key=decisions --revision 2") cat ./decisions.json ;;
   *) exit 1 ;;
 esac
 `)
@@ -190,6 +191,27 @@ test("the viewer lists all summaries and reads only the selected task, key and r
   expect(await listDocuments(input)).toEqual({})
 })
 
+test("the viewer reads decisions through their own permission and never prompts on refresh", async () => {
+  const { listDocuments, readDocument, assertPermission, evaluate } = await setup()
+  const sessionID = "ses_test"
+  const scope = { remote: "example", branch: "checkout", archive_revision: 0 }
+  const entry = { key: "decisions", revision: 2, overview: "Task decisions" }
+  const details = "## Tracking\nUse the courier."
+  writeFileSync(join(directory, "documents.json"), JSON.stringify({ ...scope, documents: [entry] }))
+  writeFileSync(join(directory, "decisions.json"), JSON.stringify({ ...scope, ...entry, details }))
+  const { index } = await listDocuments({ sessionID })
+  const selection = { sessionID, task: index!.task, key: entry.key, revision: entry.revision }
+  expect(await readDocument(selection)).toEqual({ details })
+  expect(assertPermission.mock.calls.at(-1)?.[0].action).toBe("project_decisions_read")
+  assertPermission.mockImplementation(async (input) => {
+    if (input.action !== "project_decisions_read") return
+    const request: PermissionEvaluation = { ...input, effect: "ask" }
+    evaluate(request)
+    if (request.effect === "deny") throw new Error("denied")
+  })
+  expect(await readDocument(selection)).toEqual({})
+})
+
 test("the sidebar returns all keys from one snapshot, with a saved plan first", async () => {
   const { documentKeys, assertPermission, location } = await setup()
   const input = { sessionID: "ses_test" }
@@ -328,13 +350,26 @@ test("restore a report-only task once, without the body or a request to create a
   expect(message.text).not.toContain("plan_update")
   expect(await runStep()).toEqual([])
   expect(await read({ sessionID: "ses_test" })).toEqual({ plan: task })
-  for (const tool of ["project_document_update", "project_document_append"]) {
+  for (const tool of ["project_document_update", "project_document_append", "project_decisions_append"]) {
     await afterTool({ tool, status: "error" })
     expect(emit).not.toHaveBeenCalled()
     await afterTool({ tool, status: "completed" })
     expect(emit).toHaveBeenCalledWith("documentsUpdated", {})
     emit.mockClear()
   }
+})
+
+test("restore a decisions-only task with the dedicated tools and no decision text", async () => {
+  const { history, runStep } = await setup()
+  history.push(checkpoint)
+  const task = { branch: "checkout", revision: 0, overview: null }
+  const log = { key: "decisions", revision: 1, overview: "Task decisions" }
+  writeCliResult(task, { ...task, documents: [{ ...log, details: "private choice" }] })
+  const [message] = await runStep()
+  expect(JSON.parse(message.text.split("\n")[1])).toEqual({ ...task, documents: [log] })
+  expect(message.text).toContain("decisions_read")
+  expect(message.text).toContain("decisions_append")
+  expect(message.text).not.toContain("private choice")
 })
 
 test("denied document listing preserves plan recovery without previewing documents", async () => {

@@ -203,6 +203,26 @@ test("sidebar clicks open the selected revision, switch documents and return to 
   }
 })
 
+test("Decisions opens in the existing document viewer and returns to the list", async () => {
+  const entry = { key: "decisions", id: "id-decisions", revision: 1 }
+  const { ui, rpc, panel, load, press } = await viewer("documents", [{ key: "plan" }, entry])
+  try {
+    await ui.waitForFrame((frame) => frame.includes("• Decisions"))
+    await ui.mockMouse.click(3, 2)
+    expect(panel.name).toBe("project-mcp.documents")
+    load({ ...index, documents: [{ ...entry, overview: "Task decisions" }] })
+    await ui.waitForFrame((frame) => frame.includes("Findings"))
+    expect(rpc.readDocument).toHaveBeenCalledWith(
+      { sessionID: "ses_test", task: index.task, key: "decisions", revision: 1 },
+      { location: { directory: "/checkout" } },
+    )
+    await press("escape")
+    await ui.waitForFrame((frame) => frame.includes("› Decisions"))
+  } finally {
+    await ui.dispose()
+  }
+})
+
 test("a sidebar click refreshes an older viewer index before selecting a newly added document", async () => {
   const { ui, rpc, load, slash } = await viewer("documents", [{ key: "report", id: "id-report", revision: 2 }])
   try {

@@ -1,10 +1,10 @@
 # project-mcp
 
 Keep personal settings for each Git repository and track work across sessions.
-All worktrees with the same `origin` share your settings. Plans and temporary
-Markdown documents belong to a branch and, on default branches, a named task.
-Each plan and document has its own revision history. Everything stays in a
-local SQLite database outside the checkout.
+All worktrees with the same `origin` share your settings. Plans, decision logs
+and other Markdown documents belong to a branch and, on default branches,
+a named task. Each has its own revision history. Everything stays in a local
+SQLite database outside the checkout.
 
 ## Run
 
@@ -88,9 +88,9 @@ is missing, only `main` and `master` require names.
 Use `plan_list` to see active tasks on this branch. Call `plan_select` with
 `{"name": "waybar-clock"}` to resume that task or start a new one. The
 agent picks a descriptive name from its assignment. The first `plan_update`,
-`document_update` or `document_append` saves the task. An entry with
-`overview: null` in `plan_list` has documents only. Existing plans from 0.1.0
-on these branches appear as `default`.
+`decisions_append`, `document_update` or `document_append` saves the task.
+An entry with `overview: null` in `plan_list` has documents only. Existing
+plans from 0.1.0 on these branches appear as `default`.
 
 OpenCode passes `ai.opencode/sessionID` in request metadata. The server
 remembers the selection in SQLite per session, remote and branch. Calling
@@ -101,6 +101,31 @@ must pass `name` on every read and update.
 
 Other branches have one unnamed task. Omit the name. If the default branch
 changes, existing named tasks on the former default remain accessible by name.
+
+## Task decisions
+
+Each task has one append-only decision log. It works in Plan and Build,
+even before you save a plan. Call `decisions_append` with just the new Markdown:
+
+```json
+{"details":"## Tracking\nUse the courier driver so retries follow the same policy."}
+```
+
+The first entry creates the log. Each append returns the new revision and
+metadata. To correct a decision, append an entry explaining what changed.
+Concurrent appends both survive. If a call times out, check the log before
+retrying to avoid duplicate entries.
+
+`decisions_read` returns the full Markdown by default. Pass `{"revision":2}`
+for an exact revision, or `{"details":false}` for metadata only. A null
+overview means the task has no log yet. To guard against a task switch,
+copy `remote`, `branch`, `name` if present and `revision` into the next
+append. After archiving and reusing a task name, read the new task's
+revision before appending.
+
+`document_list` includes `decisions` for viewing and archiving. Use the
+dedicated MCP tools for its contents. An existing document with that key
+keeps its overview and history and becomes append-only on the updated server.
 
 ## Temporary task documents
 
@@ -131,7 +156,7 @@ Markdown and a short overview. `plan_update` remains a Plan mode tool.
    The response includes the new revision and omits the body. If the task
    or revision changed, reread and reconcile before saving. Keys are at most
    128 characters, with no control characters or surrounding whitespace.
-   The key `plan` is reserved for the existing plan tools.
+   The keys `plan` and `decisions` are reserved for their dedicated tools.
 
 Saving opens no viewer. When ready to present the report, request the
 exact revision with `document_read`, for example
@@ -140,16 +165,16 @@ Check the returned identity and show that Markdown in chat. An unavailable
 revision returns an error. Presentation grants no approval to implement or
 commit.
 
-### Append decisions and progress
+### Append progress to a document
 
-Use `document_append` to record a decision without reading the report.
+Use `document_append` to add progress without reading the report.
 For the first entry, include an `overview` of up to 2,000 characters:
 
 ```json
 {
   "key": "implementation-report",
-  "overview": "Shipping decisions and checks",
-  "details": "## Tracking\nUse the courier driver so retries follow the same policy."
+  "overview": "Shipping progress and checks",
+  "details": "## Tracking\nMoved tracking calls to the courier driver."
 }
 ```
 
@@ -201,13 +226,14 @@ when present, revision and overview to history as a hidden message. With
 permission to run `project_document_list` without a prompt, the message also
 previews up to 12 documents, including their keys, revisions and short
 summaries. A task with just documents can resume this way. The
-agent compares the notes with the conversation and can use `plan_update`
-to record missing decisions or progress. The plugin never writes revisions.
+agent can use `decisions_read` to check the log and `plan_update` to record
+missing progress. The plugin never writes revisions.
 
 The **Documents** sidebar lists the selected task's readable documents.
-A saved plan appears first. Click the heading to collapse the list and
-see the count, or click it again to expand. The section disappears when
-there's no selected task on a default branch or neither read is available.
+A saved plan appears first, followed by **Decisions** if the task has a log.
+Click the heading to collapse the list and see the count, or click it again
+to expand. The section disappears when there's no selected task on a default
+branch or neither read is available.
 
 Click a document to open it in the `/documents` viewer. `Esc` returns to
 the list with that document selected. The viewer opens the latest listed
@@ -230,9 +256,9 @@ and `q` to close. Narrow terminals always use full screen.
 
 The sidebar and viewers refresh after `plan_select`, `plan_update` and
 `plan_archive` in OpenCode and when you change branches or worktrees.
-The sidebar and document viewer also refresh after `document_update` and
-`document_append`. While open, they check every 15 seconds for edits from
-other clients.
+The sidebar and document viewer also refresh after `decisions_append`,
+`document_update` and `document_append`. While open, they check every
+15 seconds for edits from other clients.
 
 Install the current binary as above. Keep the local MCP server named `project`
 and add the plugin to `plugins` in the same `opencode.jsonc`:
@@ -254,9 +280,10 @@ opencode plugin update 'github:pbogut/project-mcp#master::path:opencode'
 
 The plugin runs the CLI in the session directory. Automatic reads require
 permission without a prompt: `project_plan_read` for plans,
-`project_document_list` for summaries and `project_document_read` for
-the selected document. Explicit tool calls still follow the usual
-permission rules. Keep `project-mcp` on the OpenCode
+`project_document_list` for summaries, `project_decisions_read` for the
+decision log and `project_document_read` for other documents.
+Explicit tool calls still follow the usual permission rules.
+Keep `project-mcp` on the OpenCode
 server's `PATH` and use the same `XDG_STATE_HOME` for both. With no active
 task, no selection on a default branch, a disabled server or a failed read,
 the session continues without the extra message.
